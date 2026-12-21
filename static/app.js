@@ -54,6 +54,27 @@ async function checkAuthStatus() {
   }
 }
 
+// Material Symbols Rounded icon helpers (M3)
+function mdIcon(name, cls = "sm") {
+  return `<span class="material-symbols-rounded ${cls}" aria-hidden="true">${name}</span>`;
+}
+
+function getRoleIconName(role) {
+  if (role === "admin") return "workspace_premium";
+  if (role === "premium") return "star";
+  return "person";
+}
+
+function stripLeadingSymbols(text) {
+  return String(text || "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+}
+
+function renderTtlHtml(isPermanent, ttlDisplay, sizeCls = "xs") {
+  const cleanLabel = isPermanent ? (stripLeadingSymbols(ttlDisplay) || "Вечно") : (stripLeadingSymbols(ttlDisplay) || "24ч");
+  const iconName = isPermanent ? "all_inclusive" : "schedule";
+  return `${mdIcon(iconName, sizeCls)}<span>${escapeHtml(cleanLabel)}</span>`;
+}
+
 function updateProfileUI() {
   const avatar = document.getElementById("userProfileAvatar");
   const name = document.getElementById("userProfileName");
@@ -63,16 +84,16 @@ function updateProfileUI() {
 
   if (currentUser && currentUser.role !== "guest") {
     btn.className = `btn-navbar-profile ${currentUser.role_badge_class || 'user'}`;
-    if (avatar) avatar.innerText = currentUser.role_icon || "👤";
+    if (avatar) avatar.innerHTML = mdIcon(getRoleIconName(currentUser.role), "sm filled");
     if (name) name.innerText = currentUser.username;
-    if (tier) tier.innerText = currentUser.is_permanent ? "♾️ Вечно" : (currentUser.ttl_display || "⏳ 7д");
+    if (tier) tier.innerHTML = renderTtlHtml(Boolean(currentUser.is_permanent), currentUser.ttl_display || "7д", "xs");
     btn.title = `${currentUser.role_title}: ${currentUser.username} • Нажмите для перехода в личный кабинет`;
   } else {
     btn.className = "btn-navbar-profile guest";
-    if (avatar) avatar.innerText = "👤";
+    if (avatar) avatar.innerHTML = mdIcon("person", "sm");
     const shortId = currentUser?.user_id?.replace("guest_", "").slice(0, 5) || "гость";
     if (name) name.innerText = `Гость (#${shortId})`;
-    if (tier) tier.innerText = "⏳ 24ч";
+    if (tier) tier.innerHTML = renderTtlHtml(false, "24ч", "xs");
     btn.title = "Гостевой режим (файлы 24 часа). Нажмите для входа или регистрации.";
   }
 }
@@ -123,14 +144,14 @@ function switchAuthTab(tab) {
     if (formLogin) formLogin.style.display = "block";
     if (formRegister) formRegister.style.display = "none";
     if (title) title.innerText = "Вход в аккаунт";
-    if (badge) badge.innerText = "🔐";
+    if (badge) badge.innerHTML = mdIcon("lock", "md");
   } else {
     btnRegister?.classList.add("active");
     btnLogin?.classList.remove("active");
     if (formRegister) formRegister.style.display = "block";
     if (formLogin) formLogin.style.display = "none";
     if (title) title.innerText = "Регистрация";
-    if (badge) badge.innerText = "✨";
+    if (badge) badge.innerHTML = mdIcon("person_add", "md");
   }
 }
 
@@ -159,7 +180,7 @@ async function submitLogin() {
       const data = await res.json();
       closeAuthModal();
       await checkAuthStatus();
-      showToast(`С возвращением, ${data.username}! Вы вошли как ${data.role_title} ${data.role_icon}`, "success");
+      showToast(`С возвращением, ${data.username}! Вы вошли как ${data.role_title}`, "success");
       loadHistoryFiles(true);
     } else {
       const err = await res.json();
@@ -218,7 +239,7 @@ async function submitRegister() {
       const data = await res.json();
       closeAuthModal();
       await checkAuthStatus();
-      showToast(`Регистрация успешна! Добро пожаловать, ${data.username} 🎉`, "success");
+      showToast(`Регистрация успешна! Добро пожаловать, ${data.username}`, "success");
       loadHistoryFiles(true);
     } else {
       const err = await res.json();
@@ -250,7 +271,7 @@ async function openCabinetModal(tab = 'storage') {
   const regDate = document.getElementById("cabinetRegDateText");
   const adminTabBtn = document.getElementById("tabBtnCabAdmin");
 
-  if (avatarIcon) avatarIcon.innerText = currentUser?.role_icon || "👤";
+  if (avatarIcon) avatarIcon.innerHTML = mdIcon(getRoleIconName(currentUser?.role), "lg filled");
   if (userText) userText.innerText = currentUser?.username || "Пользователь";
   if (roleBadge) {
     roleBadge.className = `role-badge ${currentUser?.role_badge_class || 'user'}`;
@@ -273,12 +294,12 @@ async function openCabinetModal(tab = 'storage') {
   const metricSize = document.getElementById("cabinetMetricSize");
   const metricQuality = document.getElementById("cabinetMetricQuality");
 
-  if (metricTtl) metricTtl.innerText = currentUser?.ttl_display || "7 дней";
+  if (metricTtl) metricTtl.innerHTML = renderTtlHtml(Boolean(currentUser?.is_permanent), currentUser?.ttl_display || "7 дней", "sm");
   if (metricFiles) metricFiles.innerText = currentUser?.file_count || 0;
   if (metricSize) metricSize.innerText = currentUser?.used_size_str || "0 B";
 
   if (currentUser?.is_permanent || !currentUser?.storage_limit_bytes) {
-    if (quotaText) quotaText.innerText = `${currentUser?.used_size_str || '0 B'} / Безлимитно (♾️)`;
+    if (quotaText) quotaText.innerText = `${currentUser?.used_size_str || '0 B'} / Безлимитно`;
     if (quotaBar) {
       quotaBar.style.width = "100%";
       quotaBar.className = "quota-progress-fill unlimited";
@@ -475,9 +496,9 @@ function copyApiToken() {
       if (copyBtn) {
         const prevHtml = copyBtn.innerHTML;
         copyBtn.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg> <span>Скопировано!</span>`;
-        copyBtn.style.background = "rgba(48, 209, 88, 0.18)";
-        copyBtn.style.color = "#30d158";
-        copyBtn.style.borderColor = "rgba(48, 209, 88, 0.45)";
+        copyBtn.style.background = "var(--md-sys-color-success-container)";
+        copyBtn.style.color = "var(--md-sys-color-on-success-container)";
+        copyBtn.style.borderColor = "var(--md-sys-color-success)";
         setTimeout(() => {
           copyBtn.innerHTML = prevHtml;
           copyBtn.style.background = "";
@@ -539,12 +560,12 @@ function renderAdminUsersTable(users) {
   tbody.innerHTML = users.map(u => {
     const isOwner = u.username === "kexiky";
     const roleSelector = isOwner
-      ? `<span class="role-badge admin" style="font-size: 0.72rem;">👑 Создатель</span>`
+      ? `<span class="role-badge admin" style="font-size: 0.72rem;">${mdIcon("workspace_premium", "xs filled")}<span>Создатель</span></span>`
       : `
         <select class="admin-role-select" onchange="changeUserRole(${jsArg(u.username)}, this.value)">
-          <option value="user" ${u.role === 'user' ? 'selected' : ''}>👤 Пользователь</option>
-          <option value="premium" ${u.role === 'premium' ? 'selected' : ''}>⭐ Премиум</option>
-          <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>👑 Админ</option>
+          <option value="user" ${u.role === 'user' ? 'selected' : ''}>Пользователь</option>
+          <option value="premium" ${u.role === 'premium' ? 'selected' : ''}>Премиум</option>
+          <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Админ</option>
         </select>
       `;
 
@@ -576,7 +597,7 @@ async function changeUserRole(username, newRole) {
       body: JSON.stringify({ role: newRole })
     });
     if (res.ok) {
-      showToast(`Роль ${username} изменена на ${newRole} ✓`, "success");
+      showToast(`Роль ${username} изменена на ${newRole}`, "success");
       loadAdminData();
     } else {
       const err = await res.json();
@@ -635,12 +656,20 @@ async function submitLogout() {
   }
 }
 
-// Toast Notifications
+// Toast Notifications (M3 Snackbar)
 function showToast(message, type = "info", duration = 3500) {
   const container = document.getElementById("toastContainer");
   const toast = document.createElement("div");
   toast.className = `toast ${type}`;
-  toast.innerText = message;
+  const iconName = type === "success" ? "check_circle" : (type === "error" ? "error" : "info");
+  const iconEl = document.createElement("span");
+  iconEl.className = "material-symbols-rounded sm";
+  iconEl.setAttribute("aria-hidden", "true");
+  iconEl.textContent = iconName;
+  const textEl = document.createElement("span");
+  textEl.textContent = message;
+  toast.appendChild(iconEl);
+  toast.appendChild(textEl);
   container.appendChild(toast);
 
   setTimeout(() => {
@@ -935,7 +964,7 @@ function renderPlaylistInfo(data) {
   if (bannerAuthor) bannerAuthor.innerText = data.uploader || "Автор неизвестен";
   if (bannerCount) bannerCount.innerText = `${totalItems} ${itemTypeLabel}`;
   if (platformName) platformName.innerText = (data.platform && data.platform.name) || (isCarousel ? "Instagram" : "Плейлист");
-  if (typeBadge) typeBadge.innerText = isCarousel ? "📸 КАРУСЕЛЬ" : "📁 ПЛЕЙЛИСТ";
+  if (typeBadge) typeBadge.innerHTML = isCarousel ? `${mdIcon("photo_library", "sm")}<span>Карусель</span>` : `${mdIcon("playlist_play", "sm")}<span>Плейлист</span>`;
 
   const plTitleEl = document.getElementById("playlistTitle");
   if (plTitleEl) plTitleEl.innerText = data.title || (isCarousel ? "Карусель" : "Плейлист");
@@ -990,16 +1019,16 @@ function renderPlaylistItemsList() {
       let statusLabel = "В очереди";
       let statusTypeClass = "queued";
       if (taskInfo.status === "downloading") {
-        statusLabel = `⚡ ${pct.toFixed(1)}%`;
+        statusLabel = `${mdIcon("bolt", "xs")}<span>${pct.toFixed(1)}%</span>`;
         statusTypeClass = "downloading";
       } else if (taskInfo.status === "converting") {
-        statusLabel = "⚙ Сведение";
+        statusLabel = `${mdIcon("tune", "xs")}<span>Сведение</span>`;
         statusTypeClass = "converting";
       } else if (taskInfo.status === "completed") {
-        statusLabel = "✓ Скачано";
+        statusLabel = `${mdIcon("check_circle", "xs")}<span>Скачано</span>`;
         statusTypeClass = "completed";
       } else if (taskInfo.status === "error") {
-        statusLabel = "⚠ Ошибка";
+        statusLabel = `${mdIcon("warning", "xs")}<span>Ошибка</span>`;
         statusTypeClass = "error";
       }
 
@@ -1106,16 +1135,16 @@ function updatePlaylistItemProgress(idx, task) {
   let statusLabel = "В очереди";
   let statusTypeClass = "queued";
   if (task.status === "downloading") {
-    statusLabel = `⚡ ${pct.toFixed(1)}%`;
+    statusLabel = `${mdIcon("bolt", "xs")}<span>${pct.toFixed(1)}%</span>`;
     statusTypeClass = "downloading";
   } else if (task.status === "converting") {
-    statusLabel = "⚙ Сведение";
+    statusLabel = `${mdIcon("tune", "xs")}<span>Сведение</span>`;
     statusTypeClass = "converting";
   } else if (task.status === "completed") {
-    statusLabel = "✓ Скачано";
+    statusLabel = `${mdIcon("check_circle", "xs")}<span>Скачано</span>`;
     statusTypeClass = "completed";
   } else if (task.status === "error") {
-    statusLabel = "⚠ Ошибка";
+    statusLabel = `${mdIcon("warning", "xs")}<span>Ошибка</span>`;
     statusTypeClass = "error";
   }
 
@@ -1150,7 +1179,7 @@ function updatePlaylistItemProgress(idx, task) {
     const barFillEl = document.getElementById(`plRowBarFill-${idx}`);
 
     if (barFillEl) barFillEl.style.width = `${pct}%`;
-    if (statusTextEl) statusTextEl.innerText = statusLabel;
+    if (statusTextEl) statusTextEl.innerHTML = statusLabel;
     if (statusEl) statusEl.className = `pl-prog-status ${statusTypeClass}`;
     if (speedEl) speedEl.innerText = speedStr;
   }
@@ -1181,7 +1210,7 @@ function updatePlaylistItemProgress(idx, task) {
     `;
   } else if (isError) {
     actionsContainer.innerHTML = `
-      <span class="pl-error-icon" title="${escapeHtml(task.error || 'Ошибка')}">⚠</span>
+      <span class="pl-error-icon" title="${escapeHtml(task.error || 'Ошибка')}">${mdIcon("warning", "sm")}</span>
     `;
   }
 }
@@ -1238,7 +1267,7 @@ function updateMasterPlaylistProgress() {
   }
 
   if (completedCount === total && total > 0) {
-    if (titleEl) titleEl.innerText = "✓ Плейлист полностью скачан!";
+    if (titleEl) titleEl.innerHTML = `${mdIcon("check_circle", "sm")}<span>Плейлист полностью скачан!</span>`;
     if (cancelBtn) cancelBtn.style.display = "none";
   } else if (errorCount > 0 && activeCount === 0) {
     if (titleEl) titleEl.innerText = `Завершено с ошибками (${errorCount} сбоев)`;
@@ -1451,7 +1480,7 @@ function renderVideoInfo(data) {
 
   // Populate Quality Select options
   const selectQuality = document.getElementById("selectQuality");
-  selectQuality.innerHTML = '<option value="best" selected>🌟 Максимальное доступное (Auto Best)</option>';
+  selectQuality.innerHTML = '<option value="best" selected>Максимальное доступное (Auto Best)</option>';
 
   if (data.resolutions && data.resolutions.length > 0) {
     data.resolutions.forEach(res => {
@@ -1595,10 +1624,12 @@ function safeUrl(url) {
 async function loadTasksQueue() {
   try {
     const res = await fetch("/api/tasks");
-    if (!res.ok) return;
+    if (!res.ok) {
+      updateQueueBadge();
+      return;
+    }
     const data = await res.json();
     const tasks = data.tasks || [];
-    if (tasks.length === 0) return;
 
     for (const task of tasks) {
       handleTaskUpdate(task);
@@ -1606,6 +1637,7 @@ async function loadTasksQueue() {
     updateQueueBadge();
   } catch (err) {
     console.warn("Could not load tasks queue", err);
+    updateQueueBadge();
   }
 }
 
@@ -1899,11 +1931,11 @@ function updateSingleInlineProgress(task) {
     } else if (task.status === "converting") {
       statusPill.innerHTML = `<span class="pulse-dot-cyan"></span><span id="singleProgStatusText">Сведение потоков FFmpeg...</span>`;
     } else if (task.status === "completed") {
-      statusPill.innerHTML = `<span style="color: #10b981; font-weight: 700;">✓ Скачивание завершено!</span>`;
+      statusPill.innerHTML = `<span style="color: var(--md-sys-color-success); font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">${mdIcon("check_circle", "sm")}<span>Скачивание завершено!</span></span>`;
     } else if (task.status === "error") {
-      statusPill.innerHTML = `<span style="color: #f87171; font-weight: 700;">⚠ Ошибка скачивания</span>`;
+      statusPill.innerHTML = `<span style="color: var(--md-sys-color-error); font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">${mdIcon("warning", "sm")}<span>Ошибка скачивания</span></span>`;
     } else if (task.status === "cancelled") {
-      statusPill.innerHTML = `<span style="color: #9ca3af;">✕ Отменено</span>`;
+      statusPill.innerHTML = `<span style="color: var(--md-sys-color-on-surface-variant); display: inline-flex; align-items: center; gap: 5px;">${mdIcon("cancel", "sm")}<span>Отменено</span></span>`;
     }
   }
 
@@ -1962,9 +1994,9 @@ function updatePhotoInlineProgress(task) {
     if (task.status === "downloading") {
       statusText.innerText = `Скачивание фото (${pct.toFixed(0)}%)...`;
     } else if (task.status === "completed") {
-      statusText.innerText = "✓ Фото успешно сохранено!";
+      statusText.innerHTML = `${mdIcon("check_circle", "xs")}<span>Фото успешно сохранено!</span>`;
     } else if (task.status === "error") {
-      statusText.innerText = "⚠ Ошибка сохранения фото";
+      statusText.innerHTML = `${mdIcon("warning", "xs")}<span>Ошибка сохранения фото</span>`;
     }
   }
 
@@ -2051,19 +2083,19 @@ function renderOrUpdateTaskCard(task) {
   let statusText = "В очереди";
   let statusClass = "queued";
   if (task.status === "downloading") {
-    statusText = `⚡ ${pct.toFixed(0)}%`;
+    statusText = `${mdIcon("bolt", "xs")}<span>${pct.toFixed(0)}%</span>`;
     statusClass = "downloading";
   } else if (task.status === "converting") {
-    statusText = "⚙ Сведение";
+    statusText = `${mdIcon("tune", "xs")}<span>Сведение</span>`;
     statusClass = "converting";
   } else if (task.status === "completed") {
-    statusText = "✓ Готово";
+    statusText = `${mdIcon("check_circle", "xs")}<span>Готово</span>`;
     statusClass = "completed";
   } else if (task.status === "error") {
-    statusText = "⚠ Ошибка";
+    statusText = `${mdIcon("warning", "xs")}<span>Ошибка</span>`;
     statusClass = "error";
   } else if (task.status === "cancelled") {
-    statusText = "✕ Отменено";
+    statusText = `${mdIcon("close", "xs")}<span>Отменено</span>`;
     statusClass = "cancelled";
   }
   const statusPillHtml = `<span class="drawer-status-pill ${statusClass}">${statusText}</span>`;
@@ -2193,13 +2225,13 @@ function updateQueueBadge() {
     if (activeCount > 0) {
       badge.style.display = "inline-flex";
       badge.innerText = activeCount;
-      badge.style.background = "rgba(255, 42, 84, 0.25)";
-      badge.style.color = "#ff5277";
+      badge.style.background = "var(--md-sys-color-primary)";
+      badge.style.color = "var(--md-sys-color-on-primary)";
     } else if (totalCount > 0) {
       badge.style.display = "inline-flex";
       badge.innerText = totalCount;
-      badge.style.background = "rgba(255, 255, 255, 0.08)";
-      badge.style.color = "var(--text-muted)";
+      badge.style.background = "var(--md-sys-color-surface-container-highest)";
+      badge.style.color = "var(--md-sys-color-on-surface-variant)";
     } else {
       badge.style.display = "none";
     }
@@ -2208,13 +2240,13 @@ function updateQueueBadge() {
   if (subtitle) {
     if (activeCount > 0) {
       subtitle.innerText = `${activeCount} активн${activeCount === 1 ? 'ая' : 'ых'} загрузк${activeCount === 1 ? 'а' : 'и'}`;
-      subtitle.style.color = "#ff5277";
+      subtitle.style.color = "var(--md-sys-color-primary)";
     } else if (totalCount > 0) {
       subtitle.innerText = `Все завершены (${totalCount})`;
-      subtitle.style.color = "var(--green-accent)";
+      subtitle.style.color = "var(--md-sys-color-success)";
     } else {
       subtitle.innerText = "Очередь пуста";
-      subtitle.style.color = "var(--text-muted)";
+      subtitle.style.color = "var(--md-sys-color-on-surface-variant)";
     }
   }
 
@@ -2569,11 +2601,12 @@ function getFilePlaylistOrder(f) {
 
 function getTtlBadgeHtml(item) {
   if (item.is_permanent) {
-    return `<span class="card-ttl-badge permanent" title="Вечное хранилище (Без TTL)">♾️ Вечно</span>`;
+    return `<span class="card-ttl-badge permanent" title="Вечное хранилище (Без TTL)">${renderTtlHtml(true, "Вечно", "xs")}</span>`;
   }
-  const display = item.ttl_display || "⏳ 24ч";
+  const display = item.ttl_display || "24ч";
   const badgeClass = display.includes("30") ? "premium" : (display.includes("7") ? "user" : "guest");
-  return `<span class="card-ttl-badge ${badgeClass}" title="Срок хранения: ${display}">${display}</span>`;
+  const cleanTitle = stripLeadingSymbols(display) || "24ч";
+  return `<span class="card-ttl-badge ${badgeClass}" title="Срок хранения: ${escapeHtml(cleanTitle)}">${renderTtlHtml(false, display, "xs")}</span>`;
 }
 
 // Render History Cards (YouTube Gallery)
@@ -2914,7 +2947,7 @@ function createPlaylistCardElement(pl) {
         <span class="pl-overlay-count">${itemCount}</span>
         <span class="pl-overlay-text">ФАЙЛОВ</span>
       </div>
-      <span class="playlist-card-pill">📁 ПЛЕЙЛИСТ</span>
+      <span class="playlist-card-pill">${mdIcon("playlist_play", "xs")}<span>Плейлист</span></span>
     </div>
 
     <div class="yt-card-content">
@@ -3691,15 +3724,7 @@ function applyThemeDOM(theme, notify = false) {
   // Update navbar theme dot indicator color
   const dot = document.getElementById("navbarThemeDot");
   if (dot) {
-    const isLight = getAppMode() === "light";
-    const dotColors = {
-      cyan: isLight ? "#0284c7" : "#00d2ff",
-      monochrome: isLight ? "#0f172a" : "#ffffff",
-      indigo: isLight ? "#4f46e5" : "#6366f1",
-      emerald: isLight ? "#059669" : "#10b981",
-      crimson: isLight ? "#e11d48" : "#ff0033"
-    };
-    dot.style.background = dotColors[theme] || "#00d2ff";
+    dot.style.background = "var(--md-sys-color-primary)";
   }
 
   if (notify && typeof showToast === "function") {
@@ -3760,18 +3785,9 @@ function applyModeDOM(mode, notify = false) {
   }
 
   // Update dot in case theme requires mode-specific dot
-  const theme = getAppTheme();
   const dot = document.getElementById("navbarThemeDot");
   if (dot) {
-    const isLight = mode === "light";
-    const dotColors = {
-      cyan: isLight ? "#0284c7" : "#00d2ff",
-      monochrome: isLight ? "#0f172a" : "#ffffff",
-      indigo: isLight ? "#4f46e5" : "#6366f1",
-      emerald: isLight ? "#059669" : "#10b981",
-      crimson: isLight ? "#e11d48" : "#ff0033"
-    };
-    dot.style.background = dotColors[theme] || "#00d2ff";
+    dot.style.background = "var(--md-sys-color-primary)";
   }
 
   if (notify && typeof showToast === "function") {
