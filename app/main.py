@@ -23,27 +23,33 @@ from starlette.datastructures import MutableHeaders
 from app.downloader import (
     downloader_manager, DOWNLOADS_DIR, TEMP_DIR, DownloadLimitError, resolve_download_path,
     get_user_disk_usage, format_size, remove_user_files, assert_public_host, validate_media_url,
+    cookies_allowed_for_role,
 )
 from app.auth import (
-    create_user_token, current_user, require_admin, require_registered, public_user, TOKEN_MAX_AGE_SECONDS,
+    create_user_token, verify_user_token, current_user, require_access, require_admin, require_registered,
+    public_user, require_auth_enabled, invite_only_enabled, TOKEN_MAX_AGE_SECONDS,
 )
 from app.database import (
-    init_db, register_user, authenticate_user, update_user_password,
+    init_db, register_user, register_user_with_invite, authenticate_user, update_user_password,
     update_user_role, list_users, delete_user, ROLE_CONFIGS, CREATOR_USERNAME, DATA_DIR,
     create_telegram_link_code, get_user_telegram_id, unlink_telegram, LINK_CODE_TTL_SECONDS,
+    create_invite_code, list_invite_codes, delete_invite_code,
 )
 from app.updater import auto_update_enabled, ytdlp_update_loop
 from app.cleanup import cleanup_loop, cleanup_expired_files
-from app.ratelimit import SlidingWindowLimiter, client_ip, is_local_request, request_is_https
+from app.ratelimit import SlidingWindowLimiter, TRUST_PROXY, client_ip, is_local_request, request_is_https
 
 MAX_BATCH_ITEMS = 200
 MAX_ZIP_FILES = 500
+MAX_ZIP_TOTAL_BYTES = int(os.getenv("MEDIAPULL_MAX_ZIP_BYTES", str(4 * 1024 ** 3)))
 
 # Brute-force / abuse protection (per client address and per target account)
 _login_ip_limiter = SlidingWindowLimiter(max_events=30, window_seconds=300)
 _login_user_limiter = SlidingWindowLimiter(max_events=10, window_seconds=300)
 _register_limiter = SlidingWindowLimiter(max_events=5, window_seconds=3600)
 _info_limiter = SlidingWindowLimiter(max_events=30, window_seconds=60)
+_download_ip_limiter = SlidingWindowLimiter(max_events=30, window_seconds=300)
+_zip_limiter = SlidingWindowLimiter(max_events=10, window_seconds=300)
 
 
 @asynccontextmanager
@@ -66,24 +72,59 @@ app = FastAPI(title="MediaPull — Universal Media Downloader by Kexiky", lifesp
 
 allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "")
 if allowed_origins_env:
-    allowed_origins = [orig.strip() for orig in allowed_origins_env.split(",") if orig.strip()]
+    allowed_origins = [orig.strip().rstrip("/") for orig in allowed_origins_env.split(",") if orig.strip()]
 else:
     web_url = os.getenv("MEDIAPULL_WEB_URL", "http://127.0.0.1:8000").rstrip("/")
+    port = os.getenv("PORT", "8000").strip() or "8000"
     allowed_origins = list({
         web_url,
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
+        f"http://localhost:{port}",
+        f"http://127.0.0.1:{port}",
     })
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-MediaPull-Token", "X-MediaPull-Session"],
 )
+
+
+def _header_value(scope, name: bytes) -> Optional[str]:
+    for k, v in scope.get("headers") or ():
+        if k.lower() == name:
+            return v.decode("latin-1").strip()
+    return None
+
+
+def _origin_from_referer(referer: Optional[str]) -> Optional[str]:
+    if not referer:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(referer)
+        if parts.scheme and parts.netloc:
+            return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+    except ValueError:
+        pass
+    return None
+
+
+def _expected_origin(scope) -> Optional[str]:
+    host = _header_value(scope, b"host")
+    if not host:
+        return None
+    scheme = (scope.get("scheme") or "http").lower()
+    if TRUST_PROXY:
+        fwd_proto = _header_value(scope, b"x-forwarded-proto")
+        if fwd_proto:
+            scheme = fwd_proto.split(",")[0].strip().lower() or scheme
+    return f"{scheme}://{host.lower()}"
+
+
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_ALLOWED_ORIGINS_LOWER = {o.lower().rstrip("/") for o in allowed_origins}
+_CSRF_DENIED_BODY = json.dumps({"detail": "Запрос отклонен (недопустимый Origin)"}, ensure_ascii=False).encode("utf-8")
 
 
 class SecurityHeadersMiddleware:
@@ -97,6 +138,25 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
+        method = (scope.get("method") or "").upper()
+
+        if method in _MUTATING_METHODS and path.startswith("/api/"):
+            raw_origin = _header_value(scope, b"origin")
+            req_origin = raw_origin.lower().rstrip("/") if raw_origin else _origin_from_referer(_header_value(scope, b"referer"))
+            if req_origin:
+                expected = _expected_origin(scope)
+                if req_origin != expected and req_origin not in _ALLOWED_ORIGINS_LOWER:
+                    await send({
+                        "type": "http.response.start",
+                        "status": 403,
+                        "headers": [
+                            (b"content-type", b"application/json; charset=utf-8"),
+                            (b"content-length", str(len(_CSRF_DENIED_BODY)).encode("ascii")),
+                            (b"x-content-type-options", b"nosniff"),
+                        ],
+                    })
+                    await send({"type": "http.response.body", "body": _CSRF_DENIED_BODY})
+                    return
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
@@ -104,7 +164,15 @@ class SecurityHeadersMiddleware:
                 headers.setdefault("X-Content-Type-Options", "nosniff")
                 headers.setdefault("X-Frame-Options", "DENY")
                 headers.setdefault("Referrer-Policy", "same-origin")
-                headers.setdefault("Content-Security-Policy", "object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+                headers.setdefault(
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                    "font-src 'self' https://fonts.gstatic.com; "
+                    "img-src 'self' https: data: blob:; media-src 'self' blob:; "
+                    "connect-src 'self'; object-src 'none'; base-uri 'self'; "
+                    "frame-ancestors 'none'; form-action 'self'",
+                )
                 # Static files carry ETag / Last-Modified: "no-cache" = always revalidate, but answer 304 when unchanged.
                 if path == "/" or path.endswith((".html", ".js", ".css")):
                     headers["Cache-Control"] = "no-cache"
@@ -177,6 +245,25 @@ def visible_tasks(user: Dict[str, Any]) -> List[Dict[str, Any]]:
     return downloader_manager.get_all_tasks(user_id=None if user.get("is_admin") else user["user_id"])
 
 
+def _extract_auth_token(request: Request) -> Optional[str]:
+    auth_cookie = request.cookies.get("mediapull_auth")
+    if auth_cookie:
+        return auth_cookie
+    auth_header = request.headers.get("X-MediaPull-Token")
+    if not auth_header:
+        auth_bearer = request.headers.get("Authorization", "")
+        if auth_bearer.startswith("Bearer "):
+            auth_header = auth_bearer[7:].strip()
+    return auth_header or None
+
+
+def _token_still_valid(raw_token: Optional[str], expected_role: str) -> bool:
+    if not raw_token:
+        return False
+    rec = verify_user_token(raw_token)
+    return rec is not None and rec.get("role", "user") == expected_role
+
+
 async def validate_public_urls(urls: List[str]) -> List[str]:
     """Syntax-check every URL and make sure each distinct host resolves to a public address."""
     clean = [validate_media_url(u) for u in urls]
@@ -198,6 +285,14 @@ SSE_HEADERS = {
 class RegisterRequest(BaseModel):
     username: str = Field(max_length=64)
     password: str = Field(max_length=256)
+    invite_code: Optional[str] = Field(default=None, max_length=64)
+
+
+class CreateInviteRequest(BaseModel):
+    role: str = Field(default="user", max_length=16)
+    max_uses: int = Field(default=1, ge=1, le=100)
+    expires_days: Optional[int] = Field(default=7, ge=1, le=365)
+    note: str = Field(default="", max_length=120)
 
 
 class LoginRequest(BaseModel):
@@ -279,8 +374,25 @@ async def health():
 
 @app.get("/api/auth/me")
 async def get_auth_me(request: Request, user: Dict[str, Any] = Depends(current_user)):
+    auth_req = require_auth_enabled()
+    inv_only = invite_only_enabled()
+    is_local = is_local_request(request)
+    if auth_req and user["role"] == "guest":
+        return JSONResponse({
+            "authenticated": False,
+            "auth_required": True,
+            "invite_only": inv_only,
+            "local_desktop": is_local,
+            "role": "guest",
+            "user_id": "guest",
+            "username": "Гость",
+        })
     usage = await asyncio.to_thread(get_user_disk_usage, user["user_id"], user["role"])
     payload = public_user(user)
+    payload["authenticated"] = user["role"] != "guest"
+    payload["auth_required"] = auth_req
+    payload["invite_only"] = inv_only
+    payload["local_desktop"] = is_local
     payload["used_bytes"] = usage["total_bytes"]
     payload["file_count"] = usage["file_count"]
     payload["used_size_str"] = usage["total_size_str"]
@@ -293,7 +405,13 @@ async def auth_register(req: RegisterRequest, request: Request):
     if not _register_limiter.hit(ip):
         raise too_many_requests(_register_limiter, ip, "Слишком много регистраций с вашего адреса. Попробуйте позже.")
     try:
-        user_rec = await asyncio.to_thread(register_user, req.username, req.password)
+        user_rec = await asyncio.to_thread(
+            register_user_with_invite,
+            req.username,
+            req.password,
+            invite_code=req.invite_code,
+            require_invite=invite_only_enabled(),
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     token = create_user_token(user_rec["id"], user_rec["username"], user_rec["role"])
@@ -304,9 +422,11 @@ async def auth_register(req: RegisterRequest, request: Request):
 
 @app.post("/api/auth/login")
 async def auth_login(req: LoginRequest, request: Request):
-    # Master-password-only login maps to the creator account.
-    username = (req.username or "").strip() or CREATOR_USERNAME
-    ip_key, user_key = f"ip:{client_ip(request)}", f"user:{username.lower()}"
+    username = (req.username or "").strip()
+    if not username:
+        raise HTTPException(status_code=400, detail="Введите логин и пароль")
+    ip = client_ip(request)
+    ip_key, user_key = f"ip:{ip}", f"ip:{ip}|user:{username.lower()}"
     if not _login_ip_limiter.hit(ip_key):
         raise too_many_requests(_login_ip_limiter, ip_key, "Слишком много попыток входа. Попробуйте позже.")
     if not _login_user_limiter.hit(user_key):
@@ -314,8 +434,7 @@ async def auth_login(req: LoginRequest, request: Request):
 
     user_rec = await asyncio.to_thread(authenticate_user, username, req.password)
     if not user_rec:
-        detail = "Неверный пароль Создателя" if not (req.username or "").strip() else "Неверный логин или пароль"
-        raise HTTPException(status_code=401, detail=detail)
+        raise HTTPException(status_code=401, detail="Неверный логин или пароль")
 
     _login_user_limiter.reset(user_key)
     token = create_user_token(user_rec["id"], user_rec["username"], user_rec["role"])
@@ -325,14 +444,19 @@ async def auth_login(req: LoginRequest, request: Request):
 
 
 @app.post("/api/auth/logout")
-async def auth_logout():
+async def auth_logout(request: Request):
     res = JSONResponse({"status": "ok", "message": "Logged out"})
-    res.delete_cookie("mediapull_auth")
+    res.delete_cookie(
+        "mediapull_auth",
+        httponly=True,
+        samesite="lax",
+        secure=request_is_https(request),
+    )
     return res
 
 
 @app.post("/api/auth/change-password")
-async def auth_change_password(req: ChangePasswordRequest, user: Dict[str, Any] = Depends(require_registered)):
+async def auth_change_password(req: ChangePasswordRequest, request: Request, user: Dict[str, Any] = Depends(require_registered)):
     key = f"user:{user['username'].lower()}"
     if not _login_user_limiter.hit(key):
         raise too_many_requests(_login_user_limiter, key, "Слишком много попыток. Попробуйте позже.")
@@ -340,7 +464,10 @@ async def auth_change_password(req: ChangePasswordRequest, user: Dict[str, Any] 
         await asyncio.to_thread(update_user_password, user["username"], req.old_password, req.new_password)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"status": "ok", "message": "Пароль успешно изменен"}
+    fresh_token = create_user_token(user["db_id"], user["username"], user["role"])
+    res = JSONResponse({"status": "ok", "message": "Пароль успешно изменен"})
+    set_auth_cookie(request, res, fresh_token)
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +545,36 @@ async def admin_delete_user(username: str, _admin: Dict[str, Any] = Depends(requ
     return {"status": "ok", "message": f"Пользователь '{username}' удален"}
 
 
+@app.get("/api/admin/invites")
+async def admin_get_invites(_admin: Dict[str, Any] = Depends(require_admin)):
+    invites = await asyncio.to_thread(list_invite_codes)
+    return {"invites": invites}
+
+
+@app.post("/api/admin/invites")
+async def admin_create_invite(req: CreateInviteRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+    try:
+        inv = await asyncio.to_thread(
+            create_invite_code,
+            created_by=_admin["username"],
+            role=req.role,
+            max_uses=req.max_uses,
+            expires_days=req.expires_days,
+            note=req.note,
+        )
+        return {"status": "ok", "invite": inv}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/admin/invites/{invite_id}")
+async def admin_delete_invite(invite_id: int, _admin: Dict[str, Any] = Depends(require_admin)):
+    deleted = await asyncio.to_thread(delete_invite_code, invite_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Инвайт-код не найден")
+    return {"status": "ok"}
+
+
 @app.post("/api/admin/cleanup")
 async def admin_trigger_cleanup(_admin: Dict[str, Any] = Depends(require_admin)):
     res = await asyncio.to_thread(cleanup_expired_files)
@@ -447,22 +604,30 @@ async def admin_system_stats(_admin: Dict[str, Any] = Depends(require_admin)):
 # Info & downloads
 # ---------------------------------------------------------------------------
 @app.post("/api/info")
-async def get_info(req: InfoRequest, request: Request):
+async def get_info(req: InfoRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
     ip = client_ip(request)
     if not _info_limiter.hit(ip):
         raise too_many_requests(_info_limiter, ip, "Слишком много запросов. Подождите минуту.")
+    role = user.get("role", "guest")
     try:
         url = (await validate_public_urls([req.url.strip()]))[0]
-        return await downloader_manager.get_video_info(url)
+        return await downloader_manager.get_video_info(url, allow_cookies=cookies_allowed_for_role(role))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/download")
-async def start_download(req: DownloadRequest, request: Request, user: Dict[str, Any] = Depends(current_user)):
+async def start_download(req: DownloadRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    if not user.get("is_admin"):
+        ip = client_ip(request)
+        if not _download_ip_limiter.hit(ip):
+            raise too_many_requests(_download_ip_limiter, ip, "Слишком много загрузок с вашего адреса. Подождите немного.")
     task_id = secrets.token_hex(8)
     try:
-        url = (await validate_public_urls([req.url]))[0]
+        to_validate = [req.url] + ([req.photo_url] if req.photo_url else [])
+        validated = await validate_public_urls(to_validate)
+        url = validated[0]
+        photo_url = validated[1] if req.photo_url else None
         await downloader_manager.start_download(
             task_id=task_id,
             url=url,
@@ -480,7 +645,7 @@ async def start_download(req: DownloadRequest, request: Request, user: Dict[str,
             embed_thumbnail=req.embed_thumbnail,
             split_chapters=req.split_chapters,
             is_photo=req.is_photo,
-            photo_url=req.photo_url,
+            photo_url=photo_url,
             user_id=user["user_id"],
             role=user["role"]
         )
@@ -492,9 +657,13 @@ async def start_download(req: DownloadRequest, request: Request, user: Dict[str,
 
 
 @app.post("/api/download-batch")
-async def download_batch(req: BatchDownloadRequest, request: Request, user: Dict[str, Any] = Depends(current_user)):
+async def download_batch(req: BatchDownloadRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
     if not req.items:
         raise HTTPException(status_code=400, detail="Список элементов пуст")
+    if not user.get("is_admin"):
+        ip = client_ip(request)
+        if not _download_ip_limiter.hit(ip):
+            raise too_many_requests(_download_ip_limiter, ip, "Слишком много загрузок с вашего адреса. Подождите немного.")
 
     capacity = downloader_manager.active_task_capacity(user["user_id"], user["role"])
     if len(req.items) > capacity:
@@ -506,6 +675,9 @@ async def download_batch(req: BatchDownloadRequest, request: Request, user: Dict
     try:
         # Validate everything first so a bad item does not leave the batch half-queued.
         urls = await validate_public_urls([item.url for item in req.items])
+        extra_photos = [item.photo_url for item in req.items if item.photo_url]
+        if extra_photos:
+            await validate_public_urls(extra_photos)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -549,16 +721,22 @@ async def download_batch(req: BatchDownloadRequest, request: Request, user: Dict
 
 
 @app.get("/api/task/{task_id}")
-async def get_task_status(task_id: str, user: Dict[str, Any] = Depends(current_user)):
+async def get_task_status(task_id: str, user: Dict[str, Any] = Depends(require_access)):
     return get_owned_task(task_id, user).to_dict()
 
 
 @app.get("/api/progress/{task_id}")
-async def stream_progress(task_id: str, request: Request, user: Dict[str, Any] = Depends(current_user)):
+async def stream_progress(task_id: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
     get_owned_task(task_id, user)
+    is_registered = user.get("db_id") is not None
+    raw_token = _extract_auth_token(request) if is_registered else None
+    initial_role = user.get("role", "user")
 
     async def event_generator():
         while True:
+            if is_registered and not _token_still_valid(raw_token, initial_role):
+                yield 'event: auth_expired\ndata: {"reason": "revoked"}\n\n'
+                break
             task = downloader_manager.get_task(task_id)
             if task is None:
                 yield 'event: error\ndata: {"error": "Задача удалена"}\n\n'
@@ -576,11 +754,18 @@ async def stream_progress(task_id: str, request: Request, user: Dict[str, Any] =
 
 
 @app.get("/api/progress-stream")
-async def stream_all_progress(request: Request, user: Dict[str, Any] = Depends(current_user)):
+async def stream_all_progress(request: Request, user: Dict[str, Any] = Depends(require_access)):
+    is_registered = user.get("db_id") is not None
+    raw_token = _extract_auth_token(request) if is_registered else None
+    initial_role = user.get("role", "user")
+
     async def event_generator():
         last_payload = None
         last_sent = 0.0
         while True:
+            if is_registered and not _token_still_valid(raw_token, initial_role):
+                yield 'event: auth_expired\ndata: {"reason": "revoked"}\n\n'
+                break
             tasks_data = visible_tasks(user)
             payload = json.dumps({"tasks": tasks_data}, ensure_ascii=False)
             now = time.monotonic()
@@ -600,18 +785,18 @@ async def stream_all_progress(request: Request, user: Dict[str, Any] = Depends(c
 
 
 @app.get("/api/tasks")
-async def get_all_tasks(user: Dict[str, Any] = Depends(current_user)):
+async def get_all_tasks(user: Dict[str, Any] = Depends(require_access)):
     return {"tasks": visible_tasks(user)}
 
 
 @app.post("/api/tasks/clear-finished")
-async def clear_finished_tasks(user: Dict[str, Any] = Depends(current_user)):
+async def clear_finished_tasks(user: Dict[str, Any] = Depends(require_access)):
     cleared = downloader_manager.clear_finished_tasks(user_id=None if user.get("is_admin") else user["user_id"])
     return {"status": "cleared", "count": cleared}
 
 
 @app.post("/api/cancel/{task_id}")
-async def cancel_task(task_id: str, user: Dict[str, Any] = Depends(current_user)):
+async def cancel_task(task_id: str, user: Dict[str, Any] = Depends(require_access)):
     get_owned_task(task_id, user)
     downloader_manager.cancel_task(task_id)
     return {"status": "cancelled"}
@@ -666,7 +851,7 @@ PRIVATE_CACHE = {"Cache-Control": "private, max-age=86400"}
 
 
 @app.get("/api/history")
-async def get_history(request: Request, user: Dict[str, Any] = Depends(current_user)):
+async def get_history(request: Request, user: Dict[str, Any] = Depends(require_access)):
     data = await asyncio.to_thread(downloader_manager.list_history, user_id=user["user_id"], role=user["role"])
     return json_response(request, user, {
         "files": data["files"],
@@ -678,7 +863,7 @@ async def get_history(request: Request, user: Dict[str, Any] = Depends(current_u
 
 
 @app.api_route("/api/thumbnail/{filename:path}", methods=["GET", "HEAD"])
-async def get_thumbnail(filename: str, user: Dict[str, Any] = Depends(current_user)):
+async def get_thumbnail(filename: str, user: Dict[str, Any] = Depends(require_access)):
     thumb_path = await asyncio.to_thread(downloader_manager.get_or_create_thumbnail, filename, user_id=user["user_id"])
 
     if thumb_path and thumb_path.exists() and thumb_path.stat().st_size > 0:
@@ -691,7 +876,7 @@ async def get_thumbnail(filename: str, user: Dict[str, Any] = Depends(current_us
 
 
 @app.delete("/api/history/{filename:path}")
-async def delete_history_item(filename: str, user: Dict[str, Any] = Depends(current_user)):
+async def delete_history_item(filename: str, user: Dict[str, Any] = Depends(require_access)):
     success = await asyncio.to_thread(downloader_manager.delete_file, filename, user_id=user["user_id"])
     if not success:
         raise HTTPException(status_code=404, detail="Файл не найден на диске")
@@ -699,7 +884,7 @@ async def delete_history_item(filename: str, user: Dict[str, Any] = Depends(curr
 
 
 @app.delete("/api/playlist/{folder_name:path}")
-async def delete_playlist(folder_name: str, user: Dict[str, Any] = Depends(current_user)):
+async def delete_playlist(folder_name: str, user: Dict[str, Any] = Depends(require_access)):
     success = await asyncio.to_thread(downloader_manager.delete_playlist, folder_name, user_id=user["user_id"])
     if not success:
         raise HTTPException(status_code=404, detail="Плейлист не найден")
@@ -742,8 +927,19 @@ def _zip_response(zip_path: Path, download_name: str) -> FileResponse:
     )
 
 
+def _check_zip_budget(files: List[Path], user: Dict[str, Any]) -> None:
+    if not _zip_limiter.hit(user["user_id"]):
+        raise too_many_requests(_zip_limiter, user["user_id"], "Слишком много запросов архивации. Попробуйте позже.")
+    total_bytes = sum(f.stat().st_size for f in files)
+    if total_bytes > MAX_ZIP_TOTAL_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Суммарный размер файлов превышает лимит архива ({format_size(MAX_ZIP_TOTAL_BYTES)})",
+        )
+
+
 @app.api_route("/api/playlist/zip/{folder_name:path}", methods=["GET", "HEAD"])
-async def download_playlist_zip(folder_name: str, user: Dict[str, Any] = Depends(current_user)):
+async def download_playlist_zip(folder_name: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
     folder_path = resolve_download_path(folder_name, user_id=user["user_id"])
     if not folder_path or not folder_path.is_dir():
         raise HTTPException(status_code=404, detail="Папка плейлиста не найдена")
@@ -751,13 +947,16 @@ async def download_playlist_zip(folder_name: str, user: Dict[str, Any] = Depends
     files = [f for f in sorted(folder_path.glob("*")) if f.is_file() and not f.name.startswith(".")]
     if not files:
         raise HTTPException(status_code=404, detail="В плейлисте нет файлов")
+    if request.method == "HEAD":
+        return Response(status_code=200, headers={"Content-Type": "application/zip"})
+    _check_zip_budget(files, user)
     clean_title = re.sub(r'[\\/*?:"<>|]', "", folder_path.name).strip() or "playlist"
     zip_path = await asyncio.to_thread(_build_zip, files)
     return _zip_response(zip_path, f"{clean_title}.zip")
 
 
 @app.post("/api/batch/zip")
-async def batch_zip_download(req: BatchFilesRequest, user: Dict[str, Any] = Depends(current_user)):
+async def batch_zip_download(req: BatchFilesRequest, user: Dict[str, Any] = Depends(require_access)):
     if not req.filenames:
         raise HTTPException(status_code=400, detail="Не выбраны файлы для архивации")
 
@@ -768,13 +967,14 @@ async def batch_zip_download(req: BatchFilesRequest, user: Dict[str, Any] = Depe
             files.append(target)
     if not files:
         raise HTTPException(status_code=400, detail="Не удалось создать ZIP архив")
+    _check_zip_budget(files, user)
 
     zip_path = await asyncio.to_thread(_build_zip, files)
     return _zip_response(zip_path, "media_downloads.zip")
 
 
 @app.api_route("/api/files/{filename:path}", methods=["GET", "HEAD"])
-async def download_file(filename: str, user: Dict[str, Any] = Depends(current_user)):
+async def download_file(filename: str, user: Dict[str, Any] = Depends(require_access)):
     target = resolve_download_path(filename, user_id=user["user_id"])
     if not target or not target.is_file():
         raise HTTPException(status_code=404, detail="Файл не найден")
@@ -832,7 +1032,7 @@ def parse_range_header(header: Optional[str], size: int) -> Optional[Tuple[int, 
 
 
 @app.api_route("/api/stream/{filename:path}", methods=["GET", "HEAD"])
-async def stream_file(filename: str, request: Request, user: Dict[str, Any] = Depends(current_user)):
+async def stream_file(filename: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
     target = resolve_download_path(filename, user_id=user["user_id"])
     if not target or not target.is_file():
         raise HTTPException(status_code=404, detail="Файл не найден")
@@ -867,7 +1067,7 @@ async def stream_file(filename: str, request: Request, user: Dict[str, Any] = De
 
 
 @app.post("/api/batch/delete")
-async def batch_delete_files(req: BatchFilesRequest, user: Dict[str, Any] = Depends(current_user)):
+async def batch_delete_files(req: BatchFilesRequest, user: Dict[str, Any] = Depends(require_access)):
     if not req.filenames:
         raise HTTPException(status_code=400, detail="Не выбраны файлы")
     return await asyncio.to_thread(downloader_manager.delete_files_batch, req.filenames, user_id=user["user_id"])
@@ -904,7 +1104,7 @@ async def open_folder(request: Request, req: Optional[OpenFolderRequest] = None,
 # Subtitles
 # ---------------------------------------------------------------------------
 @app.get("/api/subtitles/{filename:path}")
-async def get_subtitles(filename: str, user: Dict[str, Any] = Depends(current_user)):
+async def get_subtitles(filename: str, user: Dict[str, Any] = Depends(require_access)):
     subs = await asyncio.to_thread(downloader_manager.get_file_subtitles, filename, user_id=user["user_id"])
     return {"subtitles": subs}
 
@@ -917,12 +1117,12 @@ async def _subtitle_vtt_response(filename: str, track_id: str, user: Dict[str, A
 
 
 @app.get("/api/subtitles-track")
-async def get_subtitle_vtt_param(filename: str, track_id: str, user: Dict[str, Any] = Depends(current_user)):
+async def get_subtitle_vtt_param(filename: str, track_id: str, user: Dict[str, Any] = Depends(require_access)):
     return await _subtitle_vtt_response(filename, track_id, user)
 
 
 @app.get("/api/subtitles-track/{filename}/{track_id:path}")
-async def get_subtitle_vtt(filename: str, track_id: str, user: Dict[str, Any] = Depends(current_user)):
+async def get_subtitle_vtt(filename: str, track_id: str, user: Dict[str, Any] = Depends(require_access)):
     return await _subtitle_vtt_response(filename, track_id, user)
 
 

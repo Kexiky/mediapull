@@ -14,6 +14,16 @@ from app.ratelimit import SlidingWindowLimiter, client_ip
 
 GUEST_ID_RE = re.compile(r"^guest_[a-f0-9]{10,32}$")
 
+
+def require_auth_enabled() -> bool:
+    """When enabled, guest access is disabled and every API action requires a user account."""
+    return os.getenv("MEDIAPULL_REQUIRE_AUTH", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def invite_only_enabled() -> bool:
+    """When enabled, registering a new account requires a valid admin-issued invite code."""
+    return os.getenv("MEDIAPULL_INVITE_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+
 # New anonymous sessions per client address per hour (guests are free to create, so cap them).
 _new_guest_limiter = SlidingWindowLimiter(
     max_events=int(os.getenv("MEDIAPULL_GUEST_SESSIONS_PER_HOUR", "60")), window_seconds=3600
@@ -179,7 +189,19 @@ def get_current_user(request: Request) -> Dict[str, Any]:
                 created_at=user_record.get("created_at"),
             )
 
-    # 2. Existing guest session (signed, so a client cannot pick someone else's id)
+    # 2. If mandatory auth is enabled, do not issue guest sessions
+    if require_auth_enabled():
+        return _build_user(
+            user_id="guest",
+            db_id=None,
+            username="Гость",
+            role="guest",
+            created_at=None,
+            is_new_session=False,
+            session_token=None,
+        )
+
+    # 3. Existing guest session (signed, so a client cannot pick someone else's id)
     guest_id = verify_guest_session_token(
         request.cookies.get("mediapull_session") or request.headers.get("X-MediaPull-Session")
     )
@@ -215,6 +237,13 @@ def get_current_user(request: Request) -> Dict[str, Any]:
 def current_user(request: Request) -> Dict[str, Any]:
     """FastAPI dependency: any visitor (registered user or guest)."""
     return get_current_user(request)
+
+
+def require_access(user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+    """Allow guests when public/dev mode is on, otherwise require a registered account."""
+    if require_auth_enabled() and user.get("role") == "guest":
+        raise HTTPException(status_code=401, detail="Требуется авторизация")
+    return user
 
 
 def require_registered(user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:

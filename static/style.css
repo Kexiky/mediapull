@@ -5394,3 +5394,188 @@ select:focus-visible {
     max-width: 100%;
   }
 }
+
+/* --------------------------------------------------------------------------
+   23. Friends-Only Mode: Remote Cleanup, Auth Lock Screen & Invite Manager
+   -------------------------------------------------------------------------- */
+body.is-remote-client .btn-open-folder,
+body.is-remote-client .btn-card-reveal,
+body.is-remote-client .btn-lightbox-finder,
+body.is-remote-client .btn-finder-only {
+  display: none !important;
+}
+
+body.auth-locked {
+  overflow: hidden;
+}
+
+body.auth-locked .app-container > header,
+body.auth-locked .app-container > main,
+body.auth-locked .app-container > footer,
+body.auth-locked #downloadsDrawer,
+body.auth-locked #downloadsDrawerOverlay {
+  display: none !important;
+}
+
+body.auth-locked #authModal {
+  background-color: var(--md-sys-color-surface);
+  z-index: 1200;
+}
+
+body.auth-locked #authModal .btn-modal-close,
+body.auth-locked #authModal .btn-modal-cancel {
+  display: none !important;
+}
+
+.admin-invites-section {
+  background-color: var(--md-sys-color-surface-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-lg);
+  padding: 14px;
+  margin-bottom: 18px;
+}
+
+.admin-invites-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.invite-create-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.invite-note-input {
+  grid-column: 1 / 3;
+  height: 36px;
+  font-size: 0.82rem;
+}
+
+.invite-create-btn {
+  height: 36px;
+  padding: 0 14px;
+  font-size: 0.82rem;
+}
+
+.admin-invites-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.invite-empty {
+  font-size: 0.8rem;
+  color: var(--md-sys-color-on-surface-variant);
+  text-align: center;
+  padding: 10px 8px;
+}
+
+.invite-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background-color: var(--md-sys-color-surface-container-low);
+  border: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.invite-row.inactive {
+  opacity: 0.62;
+}
+
+.invite-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.invite-row-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.invite-code-chip {
+  font-family: var(--md-ref-typeface-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: var(--md-sys-shape-corner-xs);
+  background-color: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.invite-meta {
+  font-size: 0.74rem;
+  color: var(--md-sys-color-on-surface-variant);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.invite-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.btn-invite-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-full);
+  background-color: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  font-size: 0.72rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.btn-invite-action:hover {
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  border-color: transparent;
+}
+
+.btn-invite-action.danger {
+  padding: 0 7px;
+  color: var(--md-sys-color-error);
+}
+
+.btn-invite-action.danger:hover {
+  background-color: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+@media (max-width: 640px) {
+  .invite-create-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .invite-note-input {
+    grid-column: auto;
+  }
+
+  .invite-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

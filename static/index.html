@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600;8..144,700&family=Roboto:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400..600,0..1,0" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=20261221_m3_6">
+  <link rel="stylesheet" href="style.css?v=20261222_friends">
   <script>
     (function() {
       try {
@@ -872,7 +872,7 @@
                 <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
                 <span>Смотреть все</span>
               </button>
-              <button type="button" class="btn-pl-banner-action" onclick="openCurrentPlaylistFolder()" title="Показать папку в Finder на Mac">
+              <button type="button" class="btn-pl-banner-action btn-finder-only" onclick="openCurrentPlaylistFolder()" title="Показать папку в Finder на Mac">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
                 <span>Finder</span>
               </button>
@@ -1106,8 +1106,8 @@
         <!-- Login Form -->
         <div class="modal-body" id="authLoginForm" style="padding: 22px;">
           <div class="form-group" style="margin-bottom: 14px;">
-            <label style="display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 6px;">Логин (или оставьте пустым для kexiky):</label>
-            <input type="text" id="loginUsernameInput" class="custom-input" placeholder="Логин (например, alex)..." style="width: 100%;" onkeydown="if(event.key==='Enter') submitLogin()">
+            <label style="display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 6px;">Логин:</label>
+            <input type="text" id="loginUsernameInput" class="custom-input" placeholder="Введите логин..." autocomplete="username" style="width: 100%;" onkeydown="if(event.key==='Enter') submitLogin()">
           </div>
           <div class="form-group" style="margin-bottom: 16px;">
             <label style="display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 6px;">Пароль:</label>
@@ -1125,9 +1125,13 @@
 
         <!-- Register Form -->
         <div class="modal-body" id="authRegisterForm" style="display: none; padding: 22px;">
-          <div class="auth-info-banner">
+          <div class="auth-info-banner" id="regInfoBanner">
             <span class="material-symbols-rounded md" aria-hidden="true">auto_awesome</span>
-            <div><strong>Преимущества регистрации:</strong> Личное хранилище 10 ГБ и сохранение файлов на 7 дней (вместо 24 часов для гостей).</div>
+            <div><strong>Доступ для друзей:</strong> Регистрация создаёт личное хранилище (10 ГБ, хранение 7 дней).</div>
+          </div>
+          <div class="form-group" id="regInviteGroup" style="display: none; margin-bottom: 14px;">
+            <label style="display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 6px;">Инвайт-код:</label>
+            <input type="text" id="regInviteCodeInput" class="custom-input" placeholder="MP-XXXX-XXXX" autocomplete="off" spellcheck="false" style="width: 100%; font-family: var(--font-mono); text-transform: uppercase;" onkeydown="if(event.key==='Enter') submitRegister()">
           </div>
           <div class="form-group" style="margin-bottom: 14px;">
             <label style="display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 6px;">Придумайте логин:</label>
@@ -1298,10 +1302,10 @@
 
             <h4 class="cabinet-section-title">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M14.31 8l5.74 9.94M9.69 8h11.48M7.38 12l5.74-9.94M9.69 16L3.95 6.06M14.31 16H2.83M16.62 12l-5.74 9.94"/></svg>
-              <span>API Токен доступа</span>
+              <span>Сессия и доступ</span>
             </h4>
-            <p class="cabinet-form-desc">Используется для быстрой интеграции с Telegram-ботом или внешними утилитами скачивания:</p>
-            <div class="cabinet-token-box">
+            <p class="cabinet-form-desc">Авторизация выполняется через защищённую HttpOnly cookie-сессию. Для привязки Telegram-бота используйте одноразовый код ниже.</p>
+            <div class="cabinet-token-box" style="display: none;">
               <input type="text" id="cabApiTokenInput" class="custom-input" readonly value="">
               <button type="button" class="btn-cabinet-copy" id="btnCopyApiToken" onclick="copyApiToken()">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -1343,6 +1347,40 @@
                 <div class="admin-stat-title">Пользователей</div>
                 <div class="admin-stat-val" id="adminStatUsersCount">--</div>
               </div>
+            </div>
+
+            <div class="admin-invites-section" id="adminInvitesSection">
+              <div class="admin-invites-header">
+                <span class="cabinet-section-title" style="margin-bottom: 0;">
+                  <span class="material-symbols-rounded sm" aria-hidden="true">confirmation_number</span>
+                  <span>Инвайт-коды для друзей</span>
+                </span>
+              </div>
+              <div class="invite-create-grid">
+                <select id="inviteRoleSelect" class="admin-role-select" title="Тариф приглашённого">
+                  <option value="user" selected>Пользователь (10 ГБ / 7 д.)</option>
+                  <option value="premium">Премиум (50 ГБ / 30 д.)</option>
+                </select>
+                <select id="inviteMaxUsesSelect" class="admin-role-select" title="Число активаций">
+                  <option value="1" selected>1 активация</option>
+                  <option value="3">3 активации</option>
+                  <option value="5">5 активаций</option>
+                  <option value="10">10 активаций</option>
+                  <option value="25">25 активаций</option>
+                </select>
+                <select id="inviteExpiresSelect" class="admin-role-select" title="Срок действия">
+                  <option value="7" selected>7 дней</option>
+                  <option value="30">30 дней</option>
+                  <option value="90">90 дней</option>
+                  <option value="">Бессрочно</option>
+                </select>
+                <input type="text" id="inviteNoteInput" class="custom-input invite-note-input" placeholder="Комментарий (имя друга)..." maxlength="120" onkeydown="if(event.key==='Enter') createAdminInvite()">
+                <button type="button" class="btn-cabinet-submit invite-create-btn" onclick="createAdminInvite()">
+                  <span class="material-symbols-rounded sm" aria-hidden="true">add</span>
+                  <span>Создать</span>
+                </button>
+              </div>
+              <div class="admin-invites-list" id="adminInvitesList"></div>
             </div>
 
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
@@ -1388,6 +1426,6 @@
 
   </div>
 
-  <script src="app.js?v=20261221_m3_5"></script>
+  <script src="app.js?v=20261222_friends"></script>
 </body>
 </html>

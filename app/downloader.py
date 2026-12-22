@@ -43,15 +43,23 @@ def get_ytdlp_cmd() -> List[str]:
         return [which]
     return [sys.executable, "-m", "yt_dlp"]
 
-def get_ytdlp_global_args() -> List[str]:
+def cookies_allowed_for_role(role: str) -> bool:
+    """Only use operator cookies for non-guests unless YTDLP_COOKIES_ALLOW_GUESTS is explicitly enabled."""
+    if role != "guest":
+        return True
+    return os.getenv("YTDLP_COOKIES_ALLOW_GUESTS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_ytdlp_global_args(include_cookies: bool = True) -> List[str]:
     """Server-wide yt-dlp options from the environment: cookies (age-restricted / private media) and proxy.
 
     Only the operator can set these (YTDLP_COOKIES_FILE, YTDLP_PROXY); nothing here is user-controlled.
     """
     args: List[str] = []
-    cookies = os.getenv("YTDLP_COOKIES_FILE", "").strip()
-    if cookies and os.path.isfile(cookies):
-        args += ["--cookies", cookies]
+    if include_cookies:
+        cookies = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+        if cookies and os.path.isfile(cookies):
+            args += ["--cookies", cookies]
     proxy = os.getenv("YTDLP_PROXY", "").strip()
     if proxy:
         args += ["--proxy", proxy]
@@ -59,7 +67,7 @@ def get_ytdlp_global_args() -> List[str]:
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DOWNLOADS_DIR = Path(os.getenv("MEDIAPULL_DOWNLOADS_DIR") or (BASE_DIR / "downloads"))
+DOWNLOADS_DIR = Path(os.getenv("MEDIAPULL_DOWNLOADS_DIR") or (BASE_DIR / "downloads")).resolve()
 DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 THUMBNAILS_DIR = DOWNLOADS_DIR / ".thumbnails"
 THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
@@ -185,42 +193,82 @@ def format_duration(seconds: Optional[float]) -> str:
     if h > 0:
         return f"{h}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
+_URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+
+
+def sanitize_error_text(text: str) -> str:
+    """Redact credentials, proxy/cookie settings, and local filesystem paths from errors/logs."""
+    if not text:
+        return ""
+    out = _URL_CREDS_RE.sub(r"\1***:***@", str(text))
+    proxy = os.getenv("YTDLP_PROXY", "").strip()
+    if proxy:
+        out = out.replace(proxy, "<proxy>")
+        out = out.replace(_URL_CREDS_RE.sub(r"\1***:***@", proxy), "<proxy>")
+    cookies = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    if cookies:
+        out = out.replace(cookies, "<cookies>")
+    data_dir = os.getenv("MEDIAPULL_DATA_DIR", "").strip()
+    for raw_path, label in (
+        (str(DOWNLOADS_DIR), "<downloads>"),
+        (data_dir, "<data>"),
+        (str(BASE_DIR), "<app>"),
+    ):
+        if raw_path:
+            out = out.replace(raw_path, label)
+            fwd = raw_path.replace("\\", "/")
+            if fwd != raw_path:
+                out = out.replace(fwd, label)
+    return out
+
+
+def _host_matches(url: str, *domains: str) -> bool:
+    """True when `url`'s hostname matches one of `domains` or is a subdomain of it."""
+    try:
+        host = (urllib.parse.urlsplit(url or "").hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
 def normalize_url(url: str) -> str:
     """Normalize URLs across platforms (RuTube, Instagram, TikTok, etc.)."""
     url = (url or "").strip()
     # Instagram: strip tracking tokens (?stkn=, ?igsh=, ?utm_source=)
-    if "instagram.com" in url.lower():
+    if _host_matches(url, "instagram.com"):
         url = re.sub(r'(\/(?:p|reel|reels|tv)\/[A-Za-z0-9_-]+)\/?\?.*$', r'\1/', url)
 
     # RuTube playlist normalization:
     # 1. URL with query parameter ?playlist=12345 or &playlist=12345
     # 2. URL like rutube.ru/playlists/12345 or rutube.ru/playlist/12345
-    rutube_match = re.search(r'rutube\.ru/(?:video/[a-zA-Z0-9_-]+/?\?[^#]*\bplaylist=(\d+)|(?:plst|playlists?)/(\d+))', url)
-    if rutube_match:
-        plst_id = rutube_match.group(1) or rutube_match.group(2)
-        if plst_id:
-            return f"https://rutube.ru/plst/{plst_id}"
+    if _host_matches(url, "rutube.ru"):
+        rutube_match = re.search(r'rutube\.ru/(?:video/[a-zA-Z0-9_-]+/?\?[^#]*\bplaylist=(\d+)|(?:plst|playlists?)/(\d+))', url)
+        if rutube_match:
+            plst_id = rutube_match.group(1) or rutube_match.group(2)
+            if plst_id:
+                return f"https://rutube.ru/plst/{plst_id}"
     return url
 
 def detect_platform(url: str) -> Dict[str, str]:
-    u = url.lower()
-    if "youtube.com" in u or "youtu.be" in u:
+    if _host_matches(url, "youtube.com", "youtu.be"):
         return {"id": "youtube", "name": "YouTube", "icon": "fa-brands fa-youtube", "color": "#ff0033"}
-    if "vk.com" in u or "vkvideo.ru" in u:
+    if _host_matches(url, "vk.com", "vkvideo.ru"):
         return {"id": "vk", "name": "VK Видео", "icon": "fa-brands fa-vk", "color": "#0077ff"}
-    if "rutube.ru" in u:
+    if _host_matches(url, "rutube.ru"):
         return {"id": "rutube", "name": "RuTube", "icon": "fa-solid fa-play", "color": "#00aaff"}
-    if "tiktok.com" in u:
+    if _host_matches(url, "tiktok.com"):
         return {"id": "tiktok", "name": "TikTok", "icon": "fa-brands fa-tiktok", "color": "#00f2fe"}
-    if "twitch.tv" in u:
+    if _host_matches(url, "twitch.tv"):
         return {"id": "twitch", "name": "Twitch", "icon": "fa-brands fa-twitch", "color": "#9146ff"}
-    if "twitter.com" in u or "x.com" in u:
+    if _host_matches(url, "twitter.com", "x.com"):
         return {"id": "x", "name": "X / Twitter", "icon": "fa-brands fa-x-twitter", "color": "#ffffff"}
-    if "instagram.com" in u:
+    if _host_matches(url, "instagram.com"):
         return {"id": "instagram", "name": "Instagram", "icon": "fa-brands fa-instagram", "color": "#e1306c"}
-    if "soundcloud.com" in u:
+    if _host_matches(url, "soundcloud.com"):
         return {"id": "soundcloud", "name": "SoundCloud", "icon": "fa-brands fa-soundcloud", "color": "#ff5500"}
-    if "vimeo.com" in u:
+    if _host_matches(url, "vimeo.com"):
         return {"id": "vimeo", "name": "Vimeo", "icon": "fa-brands fa-vimeo-v", "color": "#1ab7ea"}
     return {"id": "generic", "name": "Медиа ресурс", "icon": "fa-solid fa-globe", "color": "#a855f7"}
 
@@ -257,14 +305,46 @@ def validate_media_url(url: Optional[str]) -> str:
     return url
 
 
+_NAT64_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
+
+
+def _is_public_ipv4_or_v6(ip: ipaddress._BaseAddress) -> bool:
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_multicast
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
+    )
+
+
 def _is_public_ip(ip_str: str) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str.split("%", 1)[0])
     except ValueError:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    return ip.is_global and not ip.is_multicast
+    if isinstance(ip, ipaddress.IPv6Address):
+        if any(ip in net for net in _NAT64_NETS):
+            return False
+        if ip.ipv4_mapped is not None:
+            return _is_public_ipv4_or_v6(ip.ipv4_mapped)
+        if ip.sixtofour is not None:
+            return _is_public_ipv4_or_v6(ip.sixtofour)
+        if ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            if not _is_public_ipv4_or_v6(client_ip):
+                return False
+            if server_ip and not server_ip.is_unspecified and not _is_public_ipv4_or_v6(server_ip):
+                return False
+            return True
+    return _is_public_ipv4_or_v6(ip)
 
 
 def assert_public_host(hostname: str) -> None:
@@ -316,19 +396,34 @@ def _fetch_once(url: str, max_bytes: int, timeout: float):
     if cffi_requests is None:
         raise ValueError(f"Не удалось загрузить файл: {last_error}")
 
-    # Anti-bot fallback: browser TLS impersonation.
+    # Anti-bot fallback: browser TLS impersonation (streamed to prevent OOM DoS).
+    r = None
     try:
-        r = cffi_requests.get(url, impersonate="chrome124", timeout=timeout, allow_redirects=False)
+        r = cffi_requests.get(url, impersonate="chrome124", timeout=timeout, allow_redirects=False, stream=True)
+        if 300 <= r.status_code < 400 and r.headers.get("Location"):
+            return None, r.headers["Location"]
+        if r.status_code != 200:
+            raise ValueError(f"Не удалось загрузить файл: HTTP {r.status_code}")
+        declared = r.headers.get("Content-Length")
+        if declared and declared.isascii() and declared.isdigit() and int(declared) > max_bytes:
+            raise ValueError("Файл слишком большой")
+        chunks, total = [], 0
+        for chunk in r.iter_content(64 * 1024):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("Файл слишком большой")
+            chunks.append(chunk)
+        return b"".join(chunks), None
+    except ValueError:
+        raise
     except Exception as e:
-        raise ValueError(f"Не удалось загрузить файл: {e}")
-    if 300 <= r.status_code < 400 and r.headers.get("Location"):
-        return None, r.headers["Location"]
-    if r.status_code != 200:
-        raise ValueError(f"Не удалось загрузить файл: HTTP {r.status_code}")
-    declared = r.headers.get("Content-Length")
-    if (declared and declared.isdigit() and int(declared) > max_bytes) or len(r.content) > max_bytes:
-        raise ValueError("Файл слишком большой")
-    return r.content, None
+        raise ValueError(f"Не удалось загрузить файл: {sanitize_error_text(str(e))}")
+    finally:
+        if r is not None:
+            try:
+                r.close()
+            except Exception:
+                pass
 
 
 def safe_fetch_bytes(url: str, max_bytes: int = MAX_IMAGE_BYTES, timeout: float = 20, max_redirects: int = 5) -> bytes:
@@ -356,7 +451,9 @@ def looks_like_image(data: bytes) -> bool:
 
 def extract_instagram_post(url: str) -> Optional[Dict[str, Any]]:
     """Extract Instagram Post, Reel, Photo, or Carousel via GraphQL with impersonation."""
-    m = re.search(r"(?:instagram\.com/(?:p|reel|reels|tv)/)([A-Za-z0-9_-]+)", url)
+    if not _host_matches(url, "instagram.com"):
+        return None
+    m = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", urllib.parse.urlsplit(url).path)
     if not m:
         return None
     shortcode = m.group(1)
@@ -442,7 +539,9 @@ def get_user_root(user_id: Optional[str] = None, role: Optional[str] = None) -> 
     """
     if is_temp_user(user_id):
         sub = re.sub(r"[^a-zA-Z0-9_-]", "", str(user_id)[len(TEMP_USER_PREFIX):]).lstrip("_-")
-        temp_root = DOWNLOADS_DIR / "temp_tg" / sub if sub else DOWNLOADS_DIR / "temp_tg"
+        if not sub:
+            sub = hashlib.sha1(str(user_id).encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
+        temp_root = DOWNLOADS_DIR / "temp_tg" / sub
         temp_root.mkdir(parents=True, exist_ok=True)
         return temp_root
     if not user_id or user_id == CREATOR_USERNAME:
@@ -564,7 +663,7 @@ def _resolve_inside(user_root: Path, candidate: str) -> Optional[Path]:
         # Hidden entries (.thumbnails, .temp, .playlist_meta.json, ...) and '..' are internal; only covers are public.
         if part.startswith(".") and part != ".cover.jpg":
             return None
-    if user_root == DOWNLOADS_DIR.resolve() and parts and parts[0] == "temp_tg":
+    if user_root == DOWNLOADS_DIR.resolve() and parts and parts[0] in RESERVED_ROOT_DIRS:
         return None
     try:
         resolved = (user_root / safe_rel).resolve()
@@ -965,7 +1064,7 @@ ALLOWED_VIDEO_FORMATS = {"mp4", "mkv", "webm", "gif"}
 ALLOWED_AUDIO_FORMATS = {"mp3", "m4a", "wav", "flac", "opus", "aac"}
 ALLOWED_AUDIO_BITRATES = {"320", "256", "192", "160", "128", "96", "64"}
 _TIME_RE = re.compile(r"^\d{1,2}(:\d{1,2}){0,2}(\.\d{1,3})?$|^\d+(\.\d{1,3})?$")
-_LANG_RE = re.compile(r"^[A-Za-z0-9_.*-]{1,20}(,[A-Za-z0-9_.*-]{1,20}){0,9}$")
+_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}(?:,[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}){0,4}$")
 
 
 class DownloadLimitError(Exception):
@@ -1198,14 +1297,14 @@ class DownloaderManager:
         flush_meta_cache()
 
     # --- metadata extraction ---
-    async def get_video_info(self, url: str) -> Dict[str, Any]:
+    async def get_video_info(self, url: str, allow_cookies: bool = True) -> Dict[str, Any]:
         """Extract rich video, photo, carousel, or playlist metadata using yt-dlp and GraphQL."""
-        url = validate_media_url(url)
+        url = await validate_public_url(url)
         normalized_url = normalize_url(url)
         platform_info = detect_platform(url)
 
         # 1. Instagram extraction for Photos, Carousels, and Reels
-        if "instagram.com" in url.lower():
+        if _host_matches(url, "instagram.com"):
             try:
                 ig_data = await asyncio.to_thread(extract_instagram_post, url)
                 if not ig_data:
@@ -1297,7 +1396,7 @@ class DownloaderManager:
             except Exception:
                 pass
 
-        cmd = get_ytdlp_cmd() + get_ytdlp_global_args() + [
+        cmd = get_ytdlp_cmd() + ["--ignore-config"] + get_ytdlp_global_args(include_cookies=allow_cookies) + [
             "--dump-single-json",
             "--no-warnings",
             "--no-update",
@@ -1324,9 +1423,9 @@ class DownloaderManager:
                 raise
 
         if proc.returncode != 0:
-            err_msg = stderr.decode(errors="replace").strip()[-800:]
+            err_msg = sanitize_error_text(stderr.decode(errors="replace").strip()[-800:])
             # If Instagram video and yt-dlp failed, try direct video stream from GraphQL
-            if "instagram.com" in url.lower():
+            if _host_matches(url, "instagram.com"):
                 try:
                     ig_data = await asyncio.to_thread(extract_instagram_post, url)
                     if ig_data and ig_data.get("video_versions"):
@@ -1358,12 +1457,12 @@ class DownloaderManager:
                         }
                 except Exception:
                     pass
-            if "instagram.com" in url.lower() and "No video formats found" in err_msg:
+            if _host_matches(url, "instagram.com") and "No video formats found" in err_msg:
                 raise ValueError(
                     "В этом посте Instagram только фотографии, а получить их не удалось "
                     "(Instagram временно ограничил доступ). Повторите попытку позже."
                 )
-            raise ValueError(err_msg or "Failed to extract video information")
+            raise ValueError(sanitize_error_text(err_msg) or "Failed to extract video information")
 
         try:
             raw_data = json.loads(stdout.decode(errors="replace"))
@@ -1371,6 +1470,9 @@ class DownloaderManager:
             raise ValueError(f"Failed to parse video info: {str(e)}")
 
         is_playlist = raw_data.get("_type") == "playlist" or "entries" in raw_data
+
+        if not is_playlist and (raw_data.get("is_live") or raw_data.get("live_status") == "is_live"):
+            raise ValueError("Прямые трансляции не поддерживаются. Дождитесь завершения эфира.")
 
         if is_playlist:
             entries = []
@@ -1524,7 +1626,7 @@ class DownloaderManager:
         role: str = "guest"
     ) -> TaskState:
         """Validate the request and queue a download. Raises ValueError (bad input) or DownloadLimitError."""
-        url = validate_media_url(url)
+        url = await validate_public_url(url)
         opts = normalize_download_options(
             mode=mode, quality=quality, video_format=video_format, audio_format=audio_format,
             audio_quality=audio_quality, trim_start=trim_start, trim_end=trim_end,
@@ -1534,9 +1636,9 @@ class DownloaderManager:
         is_photo = bool(is_photo or mode == "photo")
         if is_photo:
             mode = "photo"
-        photo_url = validate_media_url(photo_url) if photo_url else None
+        photo_url = await validate_public_url(photo_url) if photo_url else None
         try:
-            playlist_thumbnail = validate_media_url(playlist_thumbnail) if playlist_thumbnail else None
+            playlist_thumbnail = await validate_public_url(playlist_thumbnail) if playlist_thumbnail else None
         except ValueError:
             playlist_thumbnail = None  # a bad cover must not fail the download itself
         title = _clean_text(title, 200, "Media Download")
@@ -1597,9 +1699,10 @@ class DownloaderManager:
         return state
 
     def _fail(self, state: TaskState, message: str) -> None:
+        safe_msg = sanitize_error_text(message)
         state.status = "error"
-        state.error = message
-        state.logs.append(f"[Ошибка] {message}")
+        state.error = safe_msg
+        state.logs.append(f"[Ошибка] {safe_msg}")
 
     async def _execute_download(
         self,
@@ -1714,7 +1817,7 @@ class DownloaderManager:
     async def _download_photo(self, state: TaskState, user_root: Path, target_dir: Path, prefix: str, photo_url: Optional[str], max_bytes: int) -> None:
         state.logs.append("Скачивание фотографии в оригинальном разрешении...")
         img_target_url = photo_url
-        if not img_target_url or "instagram.com/p/" in img_target_url or "instagram.com/reel/" in img_target_url:
+        if not img_target_url or (_host_matches(img_target_url, "instagram.com") and re.search(r"/(?:p|reel)/", urllib.parse.urlsplit(img_target_url).path)):
             try:
                 ig_info = await asyncio.to_thread(extract_instagram_post, state.url)
                 if ig_info:
@@ -1787,12 +1890,13 @@ class DownloaderManager:
         else:
             out_template = f"{base}{sep}{pfx}%(title).150B [%(height)sp].%(ext)s"
 
-        cmd = get_ytdlp_cmd() + get_ytdlp_global_args() + [
+        cmd = get_ytdlp_cmd() + ["--ignore-config"] + get_ytdlp_global_args(include_cookies=cookies_allowed_for_role(state.role)) + [
             "--no-update",
             "--no-warnings",
             "--no-mtime",
             "--newline",
             "--progress",
+            "--match-filter", "!is_live",
             "--geo-bypass",
             "-o", out_template,
             "--progress-template", "%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_estimate_str)s",
@@ -1847,13 +1951,13 @@ class DownloaderManager:
                         f"bestvideo[height<={h}]+bestaudio/"
                         f"bestvideo[width<={w}][vcodec^=avc]+bestaudio/"
                         f"bestvideo[width<={w}]+bestaudio/"
-                        f"best[height<={h}]/best"
+                        f"best[height<=?{h}]"
                     )
                 else:
                     format_spec = (
                         f"bestvideo[height<={h}]+bestaudio/"
                         f"bestvideo[width<={w}]+bestaudio/"
-                        f"best[height<={h}]/best"
+                        f"best[height<=?{h}]"
                     )
 
             cmd.extend(["-f", format_spec])
@@ -1957,30 +2061,31 @@ class DownloaderManager:
                         state.total_str = ""
                 continue
 
+            safe_line = sanitize_error_text(line)
             # Check for merge / audio conversion / destinations
             merger_match = merger_regex.search(line)
             if merger_match:
                 final_filepath = merger_match.group(1)
                 state.status = "converting"
-                state.logs.append(line)
+                state.logs.append(safe_line)
             elif "Destination:" in line:
                 dest = line.split("Destination:", 1)[1].strip()
                 if not dest.endswith((".part", ".ytdl", ".temp", ".webp")):
                     final_filepath = dest
-                state.logs.append(line)
+                state.logs.append(safe_line)
             elif "has already been downloaded" in line:
                 dest = line.replace("[download]", "").replace("has already been downloaded", "").strip()
                 if not dest.endswith((".part", ".ytdl", ".temp", ".webp")):
                     final_filepath = dest
-                state.logs.append(line)
+                state.logs.append(safe_line)
             elif "[ExtractAudio]" in line or "[EmbedThumbnail]" in line or "[Metadata]" in line:
                 state.status = "converting"
-                state.logs.append(line)
+                state.logs.append(safe_line)
             elif "ERROR:" in line or "Error" in line:
-                last_error = line
-                state.logs.append(line)
+                last_error = safe_line
+                state.logs.append(safe_line)
             else:
-                state.logs.append(line)
+                state.logs.append(safe_line)
 
         await proc.wait()
 
@@ -2238,7 +2343,14 @@ class DownloaderManager:
             d for d in user_root.iterdir()
             if d.is_dir() and not d.name.startswith(".") and not (user_root == DOWNLOADS_DIR and d.name in RESERVED_ROOT_DIRS)
         ]
-        matches = [d / name for d in folders if (d / name).is_file()]
+        matches = []
+        for d in folders:
+            cand = d / name
+            try:
+                if cand.is_file() and cand.resolve().is_relative_to(user_root):
+                    matches.append(cand)
+            except (OSError, ValueError):
+                continue
         return matches[0] if len(matches) == 1 else None
 
     def delete_file(self, filename: str, user_id: Optional[str] = None) -> bool:
@@ -2396,11 +2508,16 @@ class DownloaderManager:
                 pass
             return None
 
-        # Companion file: must be a bare file name that sits next to the media file
+        # Companion file: must be a bare file name belonging to this media file inside the same folder
         if (not track_id or track_id != Path(track_id).name or "/" in track_id or "\\" in track_id
-                or track_id.startswith(".")):
+                or track_id.startswith(".") or not track_id.startswith(target.stem + ".")):
             return None
         companion = target.parent / track_id
+        try:
+            if not companion.resolve().is_relative_to(target.parent.resolve()):
+                return None
+        except (OSError, ValueError):
+            return None
         if not companion.is_file():
             return None
         suffix = companion.suffix.lower()
@@ -2434,7 +2551,11 @@ class DownloaderManager:
             import platform
             sys_name = platform.system().lower()
             if sys_name == "windows":
-                subprocess.Popen(["explorer", f"/select,{str(target.resolve())}"])
+                resolved_target = str(target.resolve())
+                if "," in resolved_target:
+                    os.startfile(str(target.parent.resolve()))
+                else:
+                    subprocess.Popen(["explorer", f"/select,{resolved_target}"])
                 return True
             elif sys_name == "darwin":
                 subprocess.run(["open", "-R", str(target)], check=True)

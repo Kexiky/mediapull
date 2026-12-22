@@ -137,6 +137,20 @@ def init_schema() -> None:
             )
         """)
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS invite_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user',
+                note TEXT NOT NULL DEFAULT '',
+                max_uses INTEGER NOT NULL DEFAULT 1,
+                uses_count INTEGER NOT NULL DEFAULT 0,
+                created_by TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                expires_at REAL
+            )
+        """)
+
 
 def init_db() -> None:
     """Create the schema and seed the default creator account."""
@@ -190,10 +204,90 @@ def validate_username(username: str) -> str:
     return clean_user
 
 
-def register_user(username: str, password: str) -> Dict[str, Any]:
-    """Register a new user with 'user' role."""
+_INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _generate_invite_code() -> str:
+    p1 = "".join(secrets.choice(_INVITE_ALPHABET) for _ in range(4))
+    p2 = "".join(secrets.choice(_INVITE_ALPHABET) for _ in range(4))
+    return f"MP-{p1}-{p2}"
+
+
+def _format_invite_row(row: sqlite3.Row, now: Optional[float] = None) -> Dict[str, Any]:
+    ts = now if now is not None else time.time()
+    d = dict(row)
+    is_expired = d["expires_at"] is not None and d["expires_at"] < ts
+    is_exhausted = d["uses_count"] >= d["max_uses"]
+    d["is_expired"] = is_expired
+    d["is_exhausted"] = is_exhausted
+    d["is_active"] = not is_expired and not is_exhausted
+    return d
+
+
+def create_invite_code(
+    created_by: str,
+    role: str = "user",
+    max_uses: int = 1,
+    expires_days: Optional[int] = 7,
+    note: str = "",
+) -> Dict[str, Any]:
+    """Create an invite code for registering friends (role: 'user' or 'premium')."""
+    if role not in ("user", "premium"):
+        raise ValueError("Недопустимая роль для инвайта. Доступны: user, premium")
+    if not isinstance(max_uses, int) or max_uses < 1 or max_uses > 100:
+        raise ValueError("Количество активаций должно быть от 1 до 100")
+    if expires_days is not None:
+        if not isinstance(expires_days, int) or expires_days < 1 or expires_days > 365:
+            raise ValueError("Срок действия должен быть от 1 до 365 дней")
+
+    clean_note = (note or "").strip()[:120]
+    now = time.time()
+    expires_at = (now + expires_days * 86400) if expires_days is not None else None
+
+    with get_db_connection() as conn:
+        for _ in range(10):
+            code = _generate_invite_code()
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO invite_codes (code, role, note, max_uses, uses_count, created_by, created_at, expires_at)
+                    VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+                    """,
+                    (code, role, clean_note, max_uses, created_by, now, expires_at),
+                )
+                row = conn.execute("SELECT * FROM invite_codes WHERE id = ?", (cur.lastrowid,)).fetchone()
+                return _format_invite_row(row, now)
+            except sqlite3.IntegrityError:
+                continue
+    raise ValueError("Не удалось сгенерировать уникальный инвайт-код")
+
+
+def list_invite_codes() -> List[Dict[str, Any]]:
+    now = time.time()
+    with get_db_connection() as conn:
+        rows = conn.execute("SELECT * FROM invite_codes ORDER BY created_at DESC").fetchall()
+        return [_format_invite_row(r, now) for r in rows]
+
+
+def delete_invite_code(invite_id: int) -> bool:
+    with get_db_connection() as conn:
+        cur = conn.execute("DELETE FROM invite_codes WHERE id = ?", (invite_id,))
+        return cur.rowcount > 0
+
+
+def register_user_with_invite(
+    username: str,
+    password: str,
+    invite_code: Optional[str] = None,
+    require_invite: bool = False,
+) -> Dict[str, Any]:
+    """Register a new user, optionally validating and consuming an invite code atomically."""
     clean_user = validate_username(username)
     clean_pass = _validate_password(password)
+    code = (invite_code or "").strip().upper()
+
+    if require_invite and not code:
+        raise ValueError("Для регистрации требуется инвайт-код")
 
     pw_hash, salt = hash_password(clean_pass)
     now = time.time()
@@ -202,16 +296,38 @@ def register_user(username: str, password: str) -> Dict[str, Any]:
         exists = conn.execute("SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)", (clean_user,)).fetchone()
         if exists:
             raise ValueError(f"Пользователь с именем '{clean_user}' уже существует")
+
+        assigned_role = "user"
+        if code:
+            inv = conn.execute("SELECT * FROM invite_codes WHERE code = ?", (code,)).fetchone()
+            if not inv:
+                raise ValueError("Неверный инвайт-код")
+            if inv["expires_at"] is not None and inv["expires_at"] < now:
+                raise ValueError("Срок действия инвайт-кода истёк")
+            cur = conn.execute(
+                "UPDATE invite_codes SET uses_count = uses_count + 1 WHERE id = ? AND uses_count < max_uses",
+                (inv["id"],),
+            )
+            if cur.rowcount == 0:
+                raise ValueError("Инвайт-код уже использован")
+            if inv["role"] in ("user", "premium"):
+                assigned_role = inv["role"]
+
         try:
             cur = conn.execute("""
                 INSERT INTO users (username, password_hash, salt, role, created_at, last_login_at)
-                VALUES (?, ?, ?, 'user', ?, ?)
-            """, (clean_user, pw_hash, salt, now, now))
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (clean_user, pw_hash, salt, assigned_role, now, now))
         except sqlite3.IntegrityError:
             raise ValueError(f"Пользователь с именем '{clean_user}' уже существует")
         user_id = cur.lastrowid
 
     return get_user_by_id(user_id)
+
+
+def register_user(username: str, password: str) -> Dict[str, Any]:
+    """Register a new user with 'user' role."""
+    return register_user_with_invite(username, password, invite_code=None, require_invite=False)
 
 
 def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
@@ -357,20 +473,21 @@ def create_telegram_link_code(user_id: int) -> str:
 def consume_telegram_link_code(code: str, telegram_id: int) -> Optional[Dict[str, Any]]:
     """Link `telegram_id` to the account that issued `code`. Returns that user, or None for a bad/expired code."""
     now = time.time()
+    code_hash = _hash_code(code)
     with get_db_connection() as conn:
         row = conn.execute(
-            "SELECT user_id FROM telegram_link_codes WHERE code_hash = ? AND expires_at >= ?", (_hash_code(code), now)
+            "DELETE FROM telegram_link_codes WHERE code_hash = ? AND expires_at >= ? RETURNING user_id",
+            (code_hash, now),
         ).fetchone()
         if not row:
             return None
-        conn.execute("DELETE FROM telegram_link_codes WHERE code_hash = ?", (_hash_code(code),))
+        user_id = row["user_id"]
         # one Telegram account <-> one web account, in both directions
-        conn.execute("DELETE FROM telegram_links WHERE telegram_id = ? OR user_id = ?", (telegram_id, row["user_id"]))
+        conn.execute("DELETE FROM telegram_links WHERE telegram_id = ? OR user_id = ?", (telegram_id, user_id))
         conn.execute(
             "INSERT INTO telegram_links (telegram_id, user_id, linked_at) VALUES (?, ?, ?)",
-            (telegram_id, row["user_id"], now),
+            (telegram_id, user_id, now),
         )
-        user_id = row["user_id"]
     return get_user_by_id(user_id)
 
 

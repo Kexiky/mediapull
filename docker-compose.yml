@@ -6,6 +6,14 @@ services:
     # Файлы в ./data и ./downloads принадлежат пользователю контейнера (uid 1000).
     # Если ваш пользователь на хосте другой: user: "${UID}:${GID}" и chown -R на эти папки.
     command: ["python", "run.py", "--host", "0.0.0.0", "--port", "8000", "--no-reload"]
+    cpus: "2.0"
+    mem_limit: 2g
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "${PORT:-8000}:8000"
     env_file:
@@ -29,8 +37,18 @@ services:
     container_name: mediapull-bot
     restart: unless-stopped
     command: ["python", "-u", "run_bot.py"]
+    cpus: "1.5"
+    mem_limit: 1536m
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     env_file:
       - .env
+    environment:
+      - TELEGRAM_WEBHOOK_HOST=0.0.0.0
     # Webhook-режим (TELEGRAM_WEBHOOK_URL): порт слушает бот, проксируйте на него HTTPS-запросы Telegram.
     expose:
       - "8080"

@@ -14,8 +14,10 @@ let currentUser = {
   ttl_hours: 24
 };
 
+let pendingInviteCode = "";
+
 // Initialize on page load
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   // Initialize theme & mode system
   initAppTheme();
 
@@ -28,18 +30,73 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Check auth and user tier
-  checkAuthStatus();
+  // Read optional invite code from query string (?invite=MP-XXXX-XXXX)
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const inv = (params.get("invite") || "").trim().toUpperCase();
+    if (inv) {
+      pendingInviteCode = inv;
+      params.delete("invite");
+      const newSearch = params.toString();
+      const newUrl = window.location.pathname + (newSearch ? `?${newSearch}` : "") + window.location.hash;
+      window.history.replaceState({}, "", newUrl);
+    }
+  } catch (_) {}
 
-  // Load history count badge
-  loadHistoryFiles(true);
+  // Establish session cookie before opening concurrent requests or the persistent SSE stream
+  await checkAuthStatus();
 
-  // Initialize Unified Real-Time Progress Stream (Single persistent SSE socket)
-  initGlobalProgressStream();
+  if (currentUser.auth_required && !currentUser.authenticated) {
+    return;
+  }
 
-  // Load existing and active tasks into downloads queue
-  loadTasksQueue();
+  startAuthenticatedApp();
+
+  if (pendingInviteCode && currentUser.role === "guest") {
+    openAuthModal("register");
+  }
 });
+
+function startAuthenticatedApp() {
+  loadHistoryFiles(true);
+  initGlobalProgressStream();
+  loadTasksQueue();
+}
+
+function isAuthLocked() {
+  return Boolean(currentUser && currentUser.auth_required && !currentUser.authenticated);
+}
+
+function applyAccessState() {
+  const locked = isAuthLocked();
+  document.body.classList.toggle("is-remote-client", currentUser.local_desktop === false);
+  document.body.classList.toggle("auth-locked", locked);
+
+  const inviteGroup = document.getElementById("regInviteGroup");
+  if (inviteGroup) {
+    inviteGroup.style.display = (currentUser.invite_only || pendingInviteCode) ? "block" : "none";
+  }
+
+  const inviteInput = document.getElementById("regInviteCodeInput");
+  if (inviteInput && pendingInviteCode && !inviteInput.value) {
+    inviteInput.value = pendingInviteCode;
+  }
+
+  const banner = document.getElementById("regInfoBanner");
+  if (banner) {
+    const textWrap = banner.querySelector("div");
+    if (textWrap) {
+      textWrap.innerHTML = currentUser.invite_only
+        ? "<strong>Регистрация по приглашению:</strong> Введите инвайт-код от администратора, чтобы создать личный аккаунт."
+        : "<strong>Доступ для друзей:</strong> Регистрация создаёт личное хранилище (10 ГБ, хранение 7 дней).";
+    }
+  }
+
+  if (locked) {
+    stopSessionStreams();
+    openAuthModal(pendingInviteCode ? "register" : "login");
+  }
+}
 
 // Authentication & Profile Logic
 async function checkAuthStatus() {
@@ -48,6 +105,7 @@ async function checkAuthStatus() {
     if (res.ok) {
       currentUser = await res.json();
       updateProfileUI();
+      applyAccessState();
     }
   } catch (e) {
     console.error("Auth check failed:", e);
@@ -122,6 +180,7 @@ function openAuthModal(tab = 'login') {
 }
 
 function closeAuthModal() {
+  if (isAuthLocked()) return;
   const modal = document.getElementById("authModal");
   if (modal) modal.style.display = "none";
 }
@@ -162,9 +221,9 @@ async function submitLogin() {
   const username = userInput ? userInput.value.trim() : "";
   const password = passInput ? passInput.value.trim() : "";
 
-  if (!password) {
+  if (!username || !password) {
     if (errorMsg) {
-      errorMsg.innerText = "Введите пароль";
+      errorMsg.innerText = "Введите логин и пароль";
       errorMsg.style.display = "block";
     }
     return;
@@ -178,8 +237,10 @@ async function submitLogin() {
     });
     if (res.ok) {
       const data = await res.json();
-      closeAuthModal();
+      if (passInput) passInput.value = "";
       await checkAuthStatus();
+      closeAuthModal();
+      resetSessionStreams();
       showToast(`С возвращением, ${data.username}! Вы вошли как ${data.role_title}`, "success");
       loadHistoryFiles(true);
     } else {
@@ -201,12 +262,21 @@ async function submitRegister() {
   const userInput = document.getElementById("regUsernameInput");
   const passInput = document.getElementById("regPasswordInput");
   const passConfInput = document.getElementById("regPasswordConfirmInput");
+  const inviteInput = document.getElementById("regInviteCodeInput");
   const errorMsg = document.getElementById("regErrorMsg");
 
   const username = userInput ? userInput.value.trim() : "";
   const password = passInput ? passInput.value.trim() : "";
   const passwordConfirm = passConfInput ? passConfInput.value.trim() : "";
+  const invite_code = inviteInput ? inviteInput.value.trim().toUpperCase() : "";
 
+  if (currentUser.invite_only && !invite_code) {
+    if (errorMsg) {
+      errorMsg.innerText = "Введите инвайт-код для регистрации";
+      errorMsg.style.display = "block";
+    }
+    return;
+  }
   if (!username) {
     if (errorMsg) {
       errorMsg.innerText = "Введите имя пользователя";
@@ -233,12 +303,17 @@ async function submitRegister() {
     const res = await fetch("/api/auth/register", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password })
+      body: JSON.stringify({ username, password, invite_code: invite_code || null })
     });
     if (res.ok) {
       const data = await res.json();
-      closeAuthModal();
+      pendingInviteCode = "";
+      if (inviteInput) inviteInput.value = "";
+      if (passInput) passInput.value = "";
+      if (passConfInput) passConfInput.value = "";
       await checkAuthStatus();
+      closeAuthModal();
+      resetSessionStreams();
       showToast(`Регистрация успешна! Добро пожаловать, ${data.username}`, "success");
       loadHistoryFiles(true);
     } else {
@@ -317,10 +392,11 @@ async function openCabinetModal(tab = 'storage') {
     if (metricQuality) metricQuality.innerText = currentUser.role === 'premium' ? 'до 4K UHD' : 'до 1080p Full HD';
   }
 
-  // Populate API Token
+  // Populate API Token (never fabricate fake tokens)
   const tokenInput = document.getElementById("cabApiTokenInput");
   if (tokenInput) {
-    tokenInput.value = currentUser?.token || (currentUser?.username ? `mp_token_${currentUser.username}` : "");
+    tokenInput.value = "";
+    tokenInput.placeholder = "Используется защищённая HttpOnly-сессия";
   }
 
   loadTelegramLinkStatus();
@@ -524,9 +600,10 @@ function copyApiToken() {
 // Admin Panel Functions
 async function loadAdminData() {
   try {
-    const [statsRes, usersRes] = await Promise.all([
+    const [statsRes, usersRes, invitesRes] = await Promise.all([
       fetch("/api/admin/system-stats"),
-      fetch("/api/admin/users")
+      fetch("/api/admin/users"),
+      fetch("/api/admin/invites")
     ]);
 
     if (statsRes.ok) {
@@ -543,8 +620,123 @@ async function loadAdminData() {
       const data = await usersRes.json();
       renderAdminUsersTable(data.users || []);
     }
+
+    if (invitesRes.ok) {
+      const invData = await invitesRes.json();
+      renderAdminInvites(invData.invites || []);
+    }
   } catch (e) {
     console.error("Failed to load admin data:", e);
+  }
+}
+
+function renderAdminInvites(invites) {
+  const container = document.getElementById("adminInvitesList");
+  if (!container) return;
+
+  if (!invites || invites.length === 0) {
+    container.innerHTML = `<div class="invite-empty">Активных инвайт-кодов пока нет</div>`;
+    return;
+  }
+
+  container.innerHTML = invites.map(inv => {
+    const roleLabel = inv.role === "premium" ? "Премиум" : "Пользователь";
+    const statusText = inv.is_expired
+      ? "Истёк"
+      : (inv.is_exhausted ? "Использован" : (inv.expires_at ? `до ${new Date(inv.expires_at * 1000).toLocaleDateString("ru-RU")}` : "Бессрочный"));
+    const notePart = inv.note ? ` • ${escapeHtml(inv.note)}` : "";
+    const actionsHtml = inv.is_active
+      ? `
+        <button type="button" class="btn-invite-action" onclick="copyInviteLink(${jsArg(inv.code)})" title="Скопировать ссылку-приглашение">
+          ${mdIcon("link", "xs")}<span>Ссылка</span>
+        </button>
+        <button type="button" class="btn-invite-action" onclick="copyInviteCode(${jsArg(inv.code)})" title="Скопировать код">
+          ${mdIcon("content_copy", "xs")}<span>Код</span>
+        </button>
+      `
+      : "";
+
+    return `
+      <div class="invite-row ${inv.is_active ? "" : "inactive"}">
+        <div class="invite-row-main">
+          <div class="invite-row-top">
+            <span class="invite-code-chip">${escapeHtml(inv.code)}</span>
+            <span class="role-badge ${inv.role === "premium" ? "premium" : "user"}">${roleLabel}</span>
+            <span class="invite-meta">${escapeHtml(inv.uses_count)}/${escapeHtml(inv.max_uses)} • ${escapeHtml(statusText)}${notePart}</span>
+          </div>
+        </div>
+        <div class="invite-actions">
+          ${actionsHtml}
+          <button type="button" class="btn-invite-action danger" onclick="deleteAdminInvite(${Number(inv.id)})" title="Удалить инвайт-код">
+            ${mdIcon("delete", "xs")}
+          </button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function createAdminInvite() {
+  const role = document.getElementById("inviteRoleSelect")?.value || "user";
+  const maxUses = parseInt(document.getElementById("inviteMaxUsesSelect")?.value || "1", 10);
+  const expRaw = document.getElementById("inviteExpiresSelect")?.value || "";
+  const expiresDays = expRaw ? parseInt(expRaw, 10) : null;
+  const noteInput = document.getElementById("inviteNoteInput");
+  const note = noteInput ? noteInput.value.trim() : "";
+
+  try {
+    const res = await fetch("/api/admin/invites", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role, max_uses: maxUses, expires_days: expiresDays, note })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(data.detail || "Не удалось создать инвайт", "error");
+      return;
+    }
+    if (noteInput) noteInput.value = "";
+    showToast(`Инвайт создан: ${data.invite.code}`, "success");
+    copyInviteLink(data.invite.code);
+    loadAdminData();
+  } catch (e) {
+    showToast("Ошибка соединения", "error");
+  }
+}
+
+function copyInviteLink(code) {
+  const url = `${window.location.origin}/?invite=${encodeURIComponent(code)}`;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url)
+      .then(() => showToast("Ссылка-приглашение скопирована", "success"))
+      .catch(() => showToast(url, "info", 5000));
+  } else {
+    showToast(url, "info", 5000);
+  }
+}
+
+function copyInviteCode(code) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(code)
+      .then(() => showToast(`Код ${code} скопирован`, "success"))
+      .catch(() => showToast(code, "info", 4000));
+  } else {
+    showToast(code, "info", 4000);
+  }
+}
+
+async function deleteAdminInvite(inviteId) {
+  try {
+    const res = await fetch(`/api/admin/invites/${encodeURIComponent(inviteId)}`, { method: "DELETE" });
+    if (res.ok) {
+      showToast("Инвайт-код удалён", "info");
+      loadAdminData();
+    } else {
+      const err = await res.json();
+      showToast(err.detail || "Не удалось удалить инвайт", "error");
+    }
+  } catch (e) {
+    showToast("Ошибка соединения", "error");
   }
 }
 
@@ -579,10 +771,10 @@ function renderAdminUsersTable(users) {
 
     return `
       <tr>
-        <td style="color: var(--text-secondary); font-family: var(--font-mono);">${u.id}</td>
+        <td style="color: var(--text-secondary); font-family: var(--font-mono);">${escapeHtml(u.id)}</td>
         <td style="font-weight: 600;">${escapeHtml(u.username)}</td>
         <td>${roleSelector}</td>
-        <td style="font-family: var(--font-mono); font-size: 0.82rem;">${u.used_size_str || '0 B'} (${u.file_count || 0})</td>
+        <td style="font-family: var(--font-mono); font-size: 0.82rem;">${escapeHtml(u.used_size_str || '0 B')} (${escapeHtml(u.file_count || 0)})</td>
         <td style="text-align: right;">${deleteBtn}</td>
       </tr>
     `;
@@ -650,7 +842,10 @@ async function submitLogout() {
     closeCabinetModal();
     showToast("Вы вышли из учетной записи", "info");
     await checkAuthStatus();
-    loadHistoryFiles(true);
+    resetSessionStreams();
+    if (!isAuthLocked()) {
+      loadHistoryFiles(true);
+    }
   } catch (e) {
     console.error("Logout error:", e);
   }
@@ -952,10 +1147,12 @@ function renderPlaylistInfo(data) {
   const typeBadge = document.getElementById("playlistTypeBadge");
 
   if (coverImg) {
-    if (coverUrl) {
-      coverImg.src = coverUrl;
+    const safeCover = safeUrl(coverUrl);
+    if (safeCover) {
+      coverImg.src = safeCover;
       coverImg.style.display = "block";
     } else {
+      coverImg.removeAttribute("src");
       coverImg.style.display = "none";
     }
   }
@@ -1051,7 +1248,7 @@ function renderPlaylistItemsList() {
       if (isDownloading) {
         actionsHtml = `
           <div class="pl-prog-actions" id="plRowActions-${idx}">
-            <button type="button" class="btn-pl-action cancel" title="Отменить скачивание" onclick="event.stopPropagation(); cancelTask('${taskInfo.taskId}')">
+            <button type="button" class="btn-pl-action cancel" title="Отменить скачивание" onclick="event.stopPropagation(); cancelTask(${jsArg(taskInfo.taskId)})">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
             </button>
           </div>
@@ -1077,7 +1274,7 @@ function renderPlaylistItemsList() {
       <input type="checkbox" class="playlist-item-checkbox" ${isChecked ? 'checked' : ''} onchange="togglePlaylistItem(${idx})" ${isDownloading ? 'disabled' : ''} />
       <div class="playlist-item-thumb-box">
         <img src="${escapeHtml(safeUrl(thumb))}" alt="${cleanTitle}" loading="lazy" onerror="this.style.display='none'" />
-        <span class="playlist-item-duration ${item.is_photo ? 'badge-photo' : ''}">${durStr}</span>
+        <span class="playlist-item-duration ${item.is_photo ? 'badge-photo' : ''}">${escapeHtml(durStr)}</span>
       </div>
       <div class="playlist-item-meta">
         <div class="playlist-item-title" title="${cleanTitle}">${cleanTitle}</div>
@@ -1194,7 +1391,7 @@ function updatePlaylistItemProgress(idx, task) {
 
   if (isDownloading) {
     actionsContainer.innerHTML = `
-      <button type="button" class="btn-pl-action cancel" title="Отменить скачивание" onclick="event.stopPropagation(); cancelTask('${task.taskId || task.id}')">
+      <button type="button" class="btn-pl-action cancel" title="Отменить скачивание" onclick="event.stopPropagation(); cancelTask(${jsArg(task.taskId || task.id)})">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
       </button>
     `;
@@ -1443,7 +1640,7 @@ function renderVideoInfo(data) {
     if (photoCard) {
       photoCard.style.display = "flex";
       const photoImg = document.getElementById("photoPreviewImg");
-      if (photoImg) photoImg.src = data.photo_url || data.thumbnail || "";
+      if (photoImg) photoImg.src = safeUrl(data.photo_url || data.thumbnail || "");
       const pTitle = document.getElementById("photoTitle");
       if (pTitle) pTitle.innerText = data.title || "Instagram Photo";
       const pAuthor = document.getElementById("photoAuthor");
@@ -1451,7 +1648,7 @@ function renderVideoInfo(data) {
       const pDesc = document.getElementById("photoDescription");
       if (pDesc) pDesc.innerText = data.description || "Без описания";
       const pOrig = document.getElementById("photoOriginalLink");
-      if (pOrig) pOrig.href = data.original_url || "#";
+      if (pOrig) pOrig.href = safeUrl(data.original_url) || "#";
       const pRes = document.getElementById("photoResolutionBadge");
       const pTag = document.getElementById("photoResolutionTag");
       const resLabel = (data.resolutions && data.resolutions[0] && data.resolutions[0].label) || "HQ ФОТО";
@@ -1468,7 +1665,7 @@ function renderVideoInfo(data) {
   if (videoCard) videoCard.style.display = "grid";
   if (configCard) configCard.style.display = "block";
 
-  document.getElementById("videoThumb").src = data.thumbnail || "";
+  document.getElementById("videoThumb").src = safeUrl(data.thumbnail || "");
   document.getElementById("videoTitle").innerText = data.title || "YouTube Video";
   document.getElementById("authorName").innerText = data.uploader || "Автор неизвестен";
   document.getElementById("viewsCount").innerText = `${(data.view_count || 0).toLocaleString()} просмотров`;
@@ -1476,7 +1673,7 @@ function renderVideoInfo(data) {
   document.getElementById("videoDescription").innerText = data.description || "Без описания";
 
   const origLink = document.getElementById("videoOriginalLink");
-  origLink.href = data.original_url || "#";
+  origLink.href = safeUrl(data.original_url) || "#";
 
   // Populate Quality Select options
   const selectQuality = document.getElementById("selectQuality");
@@ -1618,6 +1815,14 @@ function safeUrl(url) {
     if (parsed.protocol === "http:" || parsed.protocol === "https:") return u;
   } catch (_) { /* not a URL */ }
   return "";
+}
+
+function handleDrawerThumbError(img) {
+  if (!img || !img.parentNode) return;
+  const span = document.createElement("span");
+  span.className = "drawer-row-thumb-icon";
+  span.textContent = "MP4";
+  img.replaceWith(span);
 }
 
 // Load existing/active tasks on startup
@@ -1831,6 +2036,37 @@ function handleTaskUpdate(task) {
 
 let globalProgressReconnectTimer = null;
 
+function stopSessionStreams() {
+  if (globalProgressEventSource) {
+    try { globalProgressEventSource.close(); } catch (_) {}
+    globalProgressEventSource = null;
+  }
+  if (globalProgressReconnectTimer) {
+    clearTimeout(globalProgressReconnectTimer);
+    globalProgressReconnectTimer = null;
+  }
+  if (globalProgressPollTimer) {
+    clearInterval(globalProgressPollTimer);
+    globalProgressPollTimer = null;
+  }
+}
+
+function resetSessionStreams() {
+  stopSessionStreams();
+  if (typeof activeTasksMap !== "undefined" && activeTasksMap) {
+    activeTasksMap.clear();
+  }
+  if (typeof terminalNotifiedTasks !== "undefined" && terminalNotifiedTasks) {
+    terminalNotifiedTasks.clear();
+  }
+  const queueList = document.getElementById("queueList");
+  if (queueList) queueList.innerHTML = "";
+  updateQueueBadge();
+  if (isAuthLocked()) return;
+  initGlobalProgressStream();
+  loadTasksQueue();
+}
+
 function initGlobalProgressStream() {
   if (globalProgressEventSource) {
     try { globalProgressEventSource.close(); } catch (_) {}
@@ -1839,6 +2075,11 @@ function initGlobalProgressStream() {
 
   try {
     globalProgressEventSource = new EventSource("/api/progress-stream");
+
+    globalProgressEventSource.addEventListener("auth_expired", async () => {
+      await checkAuthStatus();
+      resetSessionStreams();
+    });
 
     globalProgressEventSource.onmessage = (event) => {
       try {
@@ -2108,7 +2349,7 @@ function renderOrUpdateTaskCard(task) {
   // Thumbnail / icon
   let thumbHtml = "";
   if (task.filename) {
-    thumbHtml = `<img src="/api/thumbnail/${encodeURIComponent(task.filename)}" onerror="this.outerHTML='<span class=\\'drawer-row-thumb-icon\\'>MP4</span>'" loading="lazy" />`;
+    thumbHtml = `<img src="/api/thumbnail/${encodeURIComponent(task.filename)}" onerror="handleDrawerThumbError(this)" loading="lazy" />`;
   } else {
     const rawTag = task.format_tag ? escapeHtml(task.format_tag.split(" ")[0]) : 'YT';
     thumbHtml = `<span class="drawer-row-thumb-icon">${rawTag}</span>`;
@@ -2125,10 +2366,10 @@ function renderOrUpdateTaskCard(task) {
   let actionsHtml = "";
   if (isDownloading) {
     actionsHtml = `
-      <button type="button" class="btn-drawer-action cancel" onclick="cancelTask('${task.id}')" title="Отменить загрузку">
+      <button type="button" class="btn-drawer-action cancel" onclick="cancelTask(${jsArg(task.id)})" title="Отменить загрузку">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
       </button>
-      <button type="button" class="btn-drawer-action logs" onclick="openTaskLogsModal('${task.id}')" title="Системный лог yt-dlp">
+      <button type="button" class="btn-drawer-action logs" onclick="openTaskLogsModal(${jsArg(task.id)})" title="Системный лог yt-dlp">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
       </button>
     `;
@@ -2141,25 +2382,25 @@ function renderOrUpdateTaskCard(task) {
       <a href="/api/files/${encodedFn}" download="${escapeHtml(task.filename)}" class="btn-drawer-action download" title="Сохранить файл на диск">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
       </a>
-      <button type="button" class="btn-drawer-action logs" onclick="openTaskLogsModal('${task.id}')" title="Системный лог yt-dlp">
+      <button type="button" class="btn-drawer-action logs" onclick="openTaskLogsModal(${jsArg(task.id)})" title="Системный лог yt-dlp">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
       </button>
-      <button type="button" class="btn-drawer-action remove" onclick="removeTaskCard('${task.id}')" title="Убрать из списка">
+      <button type="button" class="btn-drawer-action remove" onclick="removeTaskCard(${jsArg(task.id)})" title="Убрать из списка">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
       </button>
     `;
   } else if (task.status === "error") {
     actionsHtml = `
-      <button type="button" class="btn-drawer-action logs" onclick="openTaskLogsModal('${task.id}')" title="Посмотреть текст ошибки">
+      <button type="button" class="btn-drawer-action logs" onclick="openTaskLogsModal(${jsArg(task.id)})" title="Посмотреть текст ошибки">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
       </button>
-      <button type="button" class="btn-drawer-action remove" onclick="removeTaskCard('${task.id}')" title="Убрать из списка">
+      <button type="button" class="btn-drawer-action remove" onclick="removeTaskCard(${jsArg(task.id)})" title="Убрать из списка">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
       </button>
     `;
   } else {
     actionsHtml = `
-      <button type="button" class="btn-drawer-action remove" onclick="removeTaskCard('${task.id}')" title="Убрать из списка">
+      <button type="button" class="btn-drawer-action remove" onclick="removeTaskCard(${jsArg(task.id)})" title="Убрать из списка">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
       </button>
     `;
@@ -2635,11 +2876,12 @@ function renderHistoryCards() {
     }
     const bannerCoverImg = document.getElementById("playlistBannerCoverImg");
     if (bannerCoverImg) {
-      const cUrl = pl ? (pl.thumbnail_url || (pl.first_thumbnail_file ? `/api/thumbnail/${encodeURIComponent(pl.first_thumbnail_file)}` : "")) : "";
+      const cUrl = safeUrl(pl ? (pl.thumbnail_url || (pl.first_thumbnail_file ? `/api/thumbnail/${encodeURIComponent(pl.first_thumbnail_file)}` : "")) : "");
       if (cUrl) {
         bannerCoverImg.src = cUrl;
         bannerCoverImg.style.display = "block";
       } else {
+        bannerCoverImg.removeAttribute("src");
         bannerCoverImg.style.display = "none";
       }
     }
@@ -2839,7 +3081,7 @@ function renderHistoryCards() {
     const durationBadgeHtml = isPhoto
       ? `<span class="yt-badge-duration">ФОТО</span>`
       : (f.duration_str 
-          ? `<span class="yt-badge-duration">${f.duration_str}</span>`
+          ? `<span class="yt-badge-duration">${escapeHtml(f.duration_str)}</span>`
           : `<span class="yt-badge-duration">${f.is_audio ? 'AUDIO' : (qTag.includes('GIF') ? 'GIF' : 'PLAY')}</span>`);
 
     const cleanTitle = f.title || f.filename;
@@ -2854,7 +3096,7 @@ function renderHistoryCards() {
     const playlistTagHtml = (f.is_in_playlist && f.playlist_name) ? `
       <span class="yt-card-playlist-tag" onclick="event.stopPropagation(); openPlaylistDetailView(${jsArg(f.playlist_folder)})" title="Открыть плейлист «${escapeHtml(f.playlist_name)}»">
         <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H8V4h12v12zm-8-2 6-4-6-4v8z"/></svg>
-        <span>${f.playlist_index ? '#' + f.playlist_index + ' ' : ''}${escapeHtml(f.playlist_name)}</span>
+        <span>${f.playlist_index ? '#' + escapeHtml(f.playlist_index) + ' ' : ''}${escapeHtml(f.playlist_name)}</span>
       </span>
     ` : "";
 
@@ -2896,11 +3138,11 @@ function renderHistoryCards() {
         ${playlistTagHtml}
         <h4 class="yt-card-title" onclick="${titleClickAction}" title="${escapeHtml(cleanTitle)}">${escapeHtml(cleanTitle)}</h4>
         <div class="yt-card-meta-row">
-          <span class="yt-meta-format ${f.is_audio ? 'audio' : (isPhoto ? 'photo' : '')}">${f.ext}</span>
+          <span class="yt-meta-format ${f.is_audio ? 'audio' : (isPhoto ? 'photo' : '')}">${escapeHtml(f.ext)}</span>
           <span class="yt-meta-dot">&bull;</span>
-          <span>${f.size_str}</span>
+          <span>${escapeHtml(f.size_str)}</span>
           <span class="yt-meta-dot">&bull;</span>
-          <span>${dateStr}</span>
+          <span>${escapeHtml(dateStr)}</span>
           <span class="yt-meta-dot">&bull;</span>
           ${getTtlBadgeHtml(f)}
         </div>
@@ -2944,7 +3186,7 @@ function createPlaylistCardElement(pl) {
       <img class="yt-thumb-img" src="${escapeHtml(safeUrl(thumbUrl))}" alt="${escapeHtml(cleanTitle)}" loading="lazy" onerror="this.style.opacity='0.4'">
       <div class="yt-playlist-overlay-side">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H8V4h12v12zm-8-2 6-4-6-4v8z"/></svg>
-        <span class="pl-overlay-count">${itemCount}</span>
+        <span class="pl-overlay-count">${escapeHtml(itemCount)}</span>
         <span class="pl-overlay-text">ФАЙЛОВ</span>
       </div>
       <span class="playlist-card-pill">${mdIcon("playlist_play", "xs")}<span>Плейлист</span></span>
@@ -2953,10 +3195,10 @@ function createPlaylistCardElement(pl) {
     <div class="yt-card-content">
       <h4 class="yt-card-title" title="${escapeHtml(cleanTitle)}">${escapeHtml(cleanTitle)}</h4>
       <div class="yt-card-meta-row">
-        <span class="yt-meta-format">${itemCount} файлов</span>
+        <span class="yt-meta-format">${escapeHtml(itemCount)} файлов</span>
         <span class="yt-meta-dot">&bull;</span>
-        <span>${pl.total_size_str}</span>
-        ${pl.total_duration_str ? `<span class="yt-meta-dot">&bull;</span><span>${pl.total_duration_str}</span>` : ''}
+        <span>${escapeHtml(pl.total_size_str)}</span>
+        ${pl.total_duration_str ? `<span class="yt-meta-dot">&bull;</span><span>${escapeHtml(pl.total_duration_str)}</span>` : ''}
         <span class="yt-meta-dot">&bull;</span>
         ${getTtlBadgeHtml(pl)}
       </div>
@@ -3444,7 +3686,7 @@ async function openPlayerModal(encodedFilename, startTime = null) {
             track.kind = "subtitles";
             track.label = sub.label || sub.name || `Субтитры ${sIdx + 1}`;
             track.srclang = sub.lang || "ru";
-            track.src = sub.url || `/api/subtitles-track?filename=${encodeURIComponent(filename)}&track_id=${encodeURIComponent(sub.id)}`;
+            track.src = safeUrl(sub.url) || `/api/subtitles-track?filename=${encodeURIComponent(filename)}&track_id=${encodeURIComponent(sub.id)}`;
             if (sIdx === 0 || sub.lang === "ru" || sub.lang === "rus") {
               track.default = true;
             }
