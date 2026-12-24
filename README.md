@@ -4,6 +4,24 @@
 
 ---
 
+## Скачать приложение (Desktop)
+
+Готовые сборки последней версии доступны на странице [GitHub Releases](https://github.com/Kexiky/mediapull/releases/latest) (включают `yt-dlp` и `FFmpeg`, работают локально без авторизации и квот):
+
+| Платформа | Файл | Установка |
+|---|---|---|
+| **macOS (Apple Silicon — M1/M2/M3/M4)** | [MediaPull-macOS-arm64.dmg](https://github.com/Kexiky/mediapull/releases/latest/download/MediaPull-macOS-arm64.dmg) | Откройте `.dmg` и перетащите `MediaPull.app` в `Applications` |
+| **macOS (Intel)** | [MediaPull-macOS-x64.dmg](https://github.com/Kexiky/mediapull/releases/latest/download/MediaPull-macOS-x64.dmg) | Откройте `.dmg` и перетащите `MediaPull.app` в `Applications` |
+| **Windows (x64)** | [MediaPull-Windows-x64.zip](https://github.com/Kexiky/mediapull/releases/latest/download/MediaPull-Windows-x64.zip) | Распакуйте архив и запустите `MediaPull\MediaPull.exe` |
+| **Контрольные суммы** | [SHA256SUMS.txt](https://github.com/Kexiky/mediapull/releases/latest/download/SHA256SUMS.txt) | Проверка целостности (`shasum -a 256 -c SHA256SUMS.txt`) |
+
+> **Примечание о первом запуске:** сборки не подписаны коммерческим сертификатом (macOS — ad-hoc, Windows — без подписи), поэтому система может показать предупреждение Gatekeeper или SmartScreen. На macOS при необходимости выполните в терминале:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/MediaPull.app
+> ```
+
+---
+
 ## Архитектура и стек технологий
 
 - **Backend**: Python 3.10+, FastAPI, Uvicorn, yt-dlp, FFmpeg (static-ffmpeg), SQLite (WAL-режим), aiogram 3.x.
