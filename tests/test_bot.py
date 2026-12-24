@@ -30,6 +30,7 @@ def _bot_state():
     bot.pending_downloads.clear()
     bot.busy_users.clear()
     bot.link_limiter.reset()
+    bot.inline_limiter.reset()
     bot.link_attempt_limiter.reset()
     bot.ALLOWED_USER_IDS.clear()
     bot.ADMIN_IDS.clear()
@@ -358,7 +359,8 @@ class FakeBot:
 
 
 @pytest.fixture
-def media_url(tmp_path):
+def media_url(tmp_path, monkeypatch):
+    monkeypatch.setattr(downloader, "ALLOW_PRIVATE_URLS", True)
     video = tmp_path / "srv" / "clip.mp4"
     video.parent.mkdir()
     res = subprocess.run(
@@ -498,7 +500,8 @@ class FakeInline:
         self.result = (results, kw)
 
 
-def test_inline_query_offers_cached_files_or_a_deep_link_button():
+def test_inline_query_offers_cached_files_or_a_deep_link_button(monkeypatch):
+    monkeypatch.setattr(downloader, "assert_public_host", lambda host: None)
     url = "https://example.com/watch/abc"
     bot_store.cache_put("k1", "video", "VID1", 5 * MB, "Clip", downloader.normalize_url(url))
     q = FakeInline(f"look {url}")
@@ -764,3 +767,75 @@ def test_img_index_parsing():
     assert f("https://www.instagram.com/p/X/?img_index=0", 9) is None
     assert f("https://www.instagram.com/p/X/?img_index=abc", 9) is None
     assert f("https://www.instagram.com/p/X/", 9) is None
+
+
+# ---------------------------------------------------------------------------
+# Security regression tests
+# ---------------------------------------------------------------------------
+def test_cancel_callback_blocks_non_owner():
+    bot.pending_downloads["sess1"] = {"owner": 100, "ts": time.time(), "url": "https://example.com/v"}
+    cb = FakeCallback("tg:cancel:sess1", user_id=200)
+    run(bot.handle_callback_download(cb, FakeBot()))
+    assert "sess1" in bot.pending_downloads
+    assert cb.edits == [] and cb.answers and "другого пользователя" in cb.answers[0]
+
+
+def test_settings_callback_blocks_non_owner():
+    cb = FakeCallback("st:100:cap", user_id=200)
+    run(bot.handle_settings_callback(cb))
+    assert bot_store.get_settings(100)["caption_mode"] == "none"
+    assert bot_store.get_settings(200)["caption_mode"] == "none"
+    assert cb.edits == [] and cb.answers and "другого пользователя" in cb.answers[0]
+
+
+def test_inline_query_filters_height_by_role_and_blocks_private_shortlink():
+    url = "https://example.com/watch/4k"
+    norm = downloader.normalize_url(url)
+    bot_store.cache_put("yt:4k|video|2160", "video", "VID4K", 100 * MB, "4K Clip", norm)
+    bot_store.cache_put("yt:4k|video|720", "video", "VID720", 20 * MB, "HD Clip", norm)
+    q = FakeInline(url, user_id=55)  # default role=user -> max 1080p
+    run(bot.handle_inline_query(q))
+    results, _ = q.result
+    assert [r.video_file_id for r in results] == ["VID720"]
+
+    q_priv = FakeInline("http://127.0.0.1:8000/secret", user_id=55)
+    run(bot.handle_inline_query(q_priv))
+    assert q_priv.result[0] == [] and q_priv.result[1].get("button") is None
+
+
+def test_webhook_generates_secret_when_unset(monkeypatch):
+    from aiohttp import web
+
+    captured = {}
+
+    class FakeSession:
+        async def close(self):
+            return None
+
+    class FakeBotWH:
+        session = FakeSession()
+
+        async def set_webhook(self, url, secret_token=None, drop_pending_updates=True):
+            captured["secret"] = secret_token
+
+    async def fake_wait(self):
+        return None
+
+    async def fake_start(self):
+        return None
+
+    monkeypatch.setattr(bot, "WEBHOOK_URL", "https://bot.example.com")
+    monkeypatch.setattr(bot, "WEBHOOK_SECRET", "")
+    monkeypatch.setattr(asyncio.Event, "wait", fake_wait)
+    monkeypatch.setattr(web.TCPSite, "start", fake_start)
+    run(bot.run_webhook(FakeBotWH()))
+    assert captured["secret"] and len(captured["secret"]) >= 20
+
+
+def test_link_code_consume_is_atomic_one_time():
+    rec = database.register_user("atomicuser", "secret123")
+    code = database.create_telegram_link_code(rec["id"])
+    first = database.consume_telegram_link_code(code, 1001)
+    second = database.consume_telegram_link_code(code, 1002)
+    assert first is not None and first["username"] == "atomicuser"
+    assert second is None

@@ -5,11 +5,13 @@ import asyncio
 from pathlib import Path
 from typing import Dict, Any
 
+import app.downloader as dl
 from app.downloader import (
-    DOWNLOADS_DIR, THUMBNAILS_DIR, TEMP_DIR, thumbnail_cache_name, prune_meta_cache,
-    flush_meta_cache, invalidate_usage, _meta_cache, _meta_lock, _cache_key,
+    thumbnail_cache_name, prune_meta_cache, flush_meta_cache, invalidate_usage,
+    _meta_cache, _meta_lock, _cache_key,
 )
 from app.database import get_user_by_username, ROLE_CONFIGS
+from app.local_config import is_local_mode
 
 DEFAULT_USER_TTL_SECONDS = ROLE_CONFIGS["user"]["ttl_seconds"]
 TEMP_FILE_MAX_AGE = 3600          # generated ZIPs / scratch files
@@ -43,7 +45,7 @@ def _clean_directory_by_ttl(target_dir: Path, ttl_seconds: int, now: float) -> t
                 freed_bytes += st.st_size
                 try:
                     rel = file_path.relative_to(target_dir).as_posix()
-                    (THUMBNAILS_DIR / thumbnail_cache_name(owner, rel)).unlink(missing_ok=True)
+                    (dl.THUMBNAILS_DIR / thumbnail_cache_name(owner, rel)).unlink(missing_ok=True)
                 except Exception:
                     pass
                 with _meta_lock:
@@ -95,8 +97,23 @@ def cleanup_expired_files() -> Dict[str, Any]:
     total_deleted = 0
     total_freed = 0
 
+    # In local/desktop mode, never auto-delete user media files; only clear scratch archives and stale cache.
+    if is_local_mode():
+        removed_tmp = _remove_old_entries(dl.TEMP_DIR, TEMP_FILE_MAX_AGE, now)
+        if dl.THUMBNAILS_DIR.exists():
+            for thumb_f in list(dl.THUMBNAILS_DIR.glob("*.jpg")):
+                try:
+                    if now - thumb_f.stat().st_mtime > ORPHAN_THUMB_MAX_AGE:
+                        thumb_f.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        pruned = prune_meta_cache()
+        flush_meta_cache()
+        invalidate_usage()
+        return {"deleted_files": 0, "freed_bytes": 0, "freed_mb": 0.0, "removed_tmp": removed_tmp, "pruned": pruned}
+
     # 1. Guest folders
-    guests_dir = DOWNLOADS_DIR / "guests"
+    guests_dir = dl.DOWNLOADS_DIR / "guests"
     guest_ttl = ROLE_CONFIGS["guest"]["ttl_seconds"]
     if guests_dir.is_dir():
         for guest_folder in list(guests_dir.iterdir()):
@@ -111,7 +128,7 @@ def cleanup_expired_files() -> Dict[str, Any]:
                     pass
 
     # 2. Registered users, by their role TTL
-    users_dir = DOWNLOADS_DIR / "users"
+    users_dir = dl.DOWNLOADS_DIR / "users"
     if users_dir.is_dir():
         for user_folder in list(users_dir.iterdir()):
             if not user_folder.is_dir():
@@ -127,12 +144,12 @@ def cleanup_expired_files() -> Dict[str, Any]:
             total_freed += f_bytes
 
     # 3. Scratch data: generated archives and abandoned Telegram jobs
-    removed_tmp = _remove_old_entries(TEMP_DIR, TEMP_FILE_MAX_AGE, now)
-    removed_tmp += _remove_old_entries(DOWNLOADS_DIR / "temp_tg", TELEGRAM_TEMP_MAX_AGE, now)
+    removed_tmp = _remove_old_entries(dl.TEMP_DIR, TEMP_FILE_MAX_AGE, now)
+    removed_tmp += _remove_old_entries(dl.DOWNLOADS_DIR / "temp_tg", TELEGRAM_TEMP_MAX_AGE, now)
 
     # 4. Orphan thumbnails
-    if THUMBNAILS_DIR.exists():
-        for thumb_f in list(THUMBNAILS_DIR.glob("*.jpg")):
+    if dl.THUMBNAILS_DIR.exists():
+        for thumb_f in list(dl.THUMBNAILS_DIR.glob("*.jpg")):
             try:
                 if now - thumb_f.stat().st_mtime > ORPHAN_THUMB_MAX_AGE:
                     thumb_f.unlink(missing_ok=True)

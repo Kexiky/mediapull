@@ -63,7 +63,7 @@ from app import bot_store, database
 from app.bot_queue import JobQueue
 from app.downloader import (
     downloader_manager, detect_platform, format_size, format_duration, validate_public_url,
-    normalize_url, DOWNLOADS_DIR, IMAGE_EXTS, AUDIO_EXTS,
+    normalize_url, sanitize_error_text, cookies_allowed_for_role, DOWNLOADS_DIR, IMAGE_EXTS, AUDIO_EXTS,
 )
 from app.ratelimit import SlidingWindowLimiter
 from app.roles import ROLE_CONFIGS
@@ -93,7 +93,7 @@ if BOT_DEFAULT_ROLE not in ROLE_CONFIGS or BOT_DEFAULT_ROLE == "admin":
 
 WEBHOOK_URL = os.getenv("TELEGRAM_WEBHOOK_URL", "").strip().rstrip("/")
 WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
-WEBHOOK_HOST = os.getenv("TELEGRAM_WEBHOOK_HOST", "0.0.0.0")
+WEBHOOK_HOST = os.getenv("TELEGRAM_WEBHOOK_HOST", "127.0.0.1")
 WEBHOOK_PORT = int(os.getenv("TELEGRAM_WEBHOOK_PORT") or 8080)
 WEBHOOK_PATH = "/telegram/webhook"
 
@@ -101,7 +101,7 @@ CAROUSEL_MAX_SLIDES = int(os.getenv("TELEGRAM_MAX_CAROUSEL_SLIDES") or 20)
 TG_ALBUM_SIZE = 10                      # Telegram accepts 2-10 items per media group
 TG_PHOTO_MAX_BYTES = 10 * 1024 * 1024   # larger images must be sent as documents
 STANDARD_HEIGHTS = [2160, 1440, 1080, 720, 480, 360]
-SUBTITLE_LANG_RE = re.compile(r"^[A-Za-z0-9_.*-]{1,20}$")
+SUBTITLE_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$")
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 
 
@@ -123,8 +123,14 @@ BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
 
 # Per-user protection against flooding the server with link analysis requests
 link_limiter = SlidingWindowLimiter(max_events=10, window_seconds=60)
+# Per-user protection against inline query floods / shortlink DB bloat
+inline_limiter = SlidingWindowLimiter(max_events=20, window_seconds=60)
 # /link brute-force protection (codes are 32 bits and expire after 10 minutes)
 link_attempt_limiter = SlidingWindowLimiter(max_events=5, window_seconds=600)
+
+
+def _cookies_configured() -> bool:
+    return bool(os.getenv("YTDLP_COOKIES_FILE", "").strip())
 # Users that currently have a download running (one at a time per user)
 busy_users: Set[int] = set()
 # Video compression is CPU-heavy: one at a time
@@ -258,7 +264,7 @@ class AccessMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         user = data.get("event_from_user")
         if user is None:
-            return await handler(event, data)
+            return None
         reason = access_denied_reason(user.id)
         if reason is None:
             return await handler(event, data)
@@ -524,8 +530,9 @@ async def handle_start(message: Message, command: CommandObject):
         "• <code>/formats ссылка</code> — доступные форматы и размеры\n"
         "• <code>/subs ссылка</code> — субтитры файлом (SRT)\n"
         "• <code>/link КОД</code> — привязать аккаунт с сайта (тариф и библиотека)\n"
-        "• <code>/help</code> — помощь и советы\n"
-        f"• 🌐 Веб-версия: <a href=\"{html.escape(WEB_BASE_URL, quote=True)}\">{html.escape(WEB_BASE_URL)}</a>"
+        "• <code>/help</code> — помощь и советы"
+        + (f"\n• 🌐 Веб-версия: <a href=\"{html.escape(WEB_BASE_URL, quote=True)}\">{html.escape(WEB_BASE_URL)}</a>"
+           if format_web_button_url(WEB_BASE_URL) else "")
     )
     await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
 
@@ -566,17 +573,17 @@ def settings_view(tg_id: int):
         lines.append("\n🔗 Аккаунт не привязан — применяется тариф «Пользователь». Привязка: <code>/link КОД</code> (код — в личном кабинете сайта).")
 
     kb = InlineKeyboardBuilder()
-    kb.row(InlineKeyboardButton(text=f"🏷 Подпись: {'название' if s['caption_mode'] == 'title' else 'нет'}", callback_data="st:cap"))
+    kb.row(InlineKeyboardButton(text=f"🏷 Подпись: {'название' if s['caption_mode'] == 'title' else 'нет'}", callback_data=f"st:{tg_id}:cap"))
     row = []
     for q in ("ask", "auto", "360", "480", "720", "1080"):
         mark = "✅ " if s["quality_pref"] == q else ""
-        row.append(InlineKeyboardButton(text=f"{mark}{quality_names[q]}", callback_data=f"st:q:{q}"))
+        row.append(InlineKeyboardButton(text=f"{mark}{quality_names[q]}", callback_data=f"st:{tg_id}:q:{q}"))
     kb.row(*row[:3])
     kb.row(*row[3:])
     if identity.web_user:
-        kb.row(InlineKeyboardButton(text=f"💾 Библиотека: {'вкл' if s['save_library'] else 'выкл'}", callback_data="st:lib"))
-        kb.row(InlineKeyboardButton(text="🔓 Отвязать аккаунт", callback_data="st:unlink"))
-    kb.row(InlineKeyboardButton(text="✖ Закрыть", callback_data="st:close"))
+        kb.row(InlineKeyboardButton(text=f"💾 Библиотека: {'вкл' if s['save_library'] else 'выкл'}", callback_data=f"st:{tg_id}:lib"))
+        kb.row(InlineKeyboardButton(text="🔓 Отвязать аккаунт", callback_data=f"st:{tg_id}:unlink"))
+    kb.row(InlineKeyboardButton(text="✖ Закрыть", callback_data=f"st:{tg_id}:close"))
     return "\n".join(lines), kb.as_markup()
 
 
@@ -614,7 +621,20 @@ async def handle_caption_toggle(message: Message):
 async def handle_settings_callback(callback: CallbackQuery):
     tg_id = callback.from_user.id
     parts = callback.data.split(":")
-    action = parts[1] if len(parts) > 1 else ""
+    if len(parts) >= 3 and parts[1].isdigit():
+        owner_id = int(parts[1])
+        if owner_id != tg_id:
+            await callback.answer("Эта кнопка предназначена для другого пользователя.", show_alert=True)
+            return
+        action = parts[2]
+        arg = parts[3] if len(parts) > 3 else None
+    else:
+        chat = getattr(callback.message, "chat", None)
+        if getattr(chat, "type", "private") != "private":
+            await callback.answer("Откройте свои настройки командой /settings.", show_alert=True)
+            return
+        action = parts[1] if len(parts) > 1 else ""
+        arg = parts[2] if len(parts) > 2 else None
     s = bot_store.get_settings(tg_id)
 
     if action == "close":
@@ -623,8 +643,8 @@ async def handle_settings_callback(callback: CallbackQuery):
         return
     if action == "cap":
         bot_store.set_setting(tg_id, "caption_mode", "none" if s["caption_mode"] == "title" else "title")
-    elif action == "q" and len(parts) > 2 and parts[2] in bot_store.QUALITY_PREFS:
-        bot_store.set_setting(tg_id, "quality_pref", parts[2])
+    elif action == "q" and arg and arg in bot_store.QUALITY_PREFS:
+        bot_store.set_setting(tg_id, "quality_pref", arg)
     elif action == "lib":
         if not resolve_identity(tg_id).web_user:
             await callback.answer("Сначала привяжите аккаунт: /link КОД", show_alert=True)
@@ -784,11 +804,18 @@ async def handle_closed(message: Message, command: CommandObject):
         return
     arg = (command.args or "").strip().lower()
     if arg not in ("on", "off"):
-        state = "включён" if bot_store.get_closed_mode() else "выключен"
-        await message.answer(f"Закрытый режим {state}. Использование: <code>/closed on|off</code>", parse_mode="HTML")
+        effective = bool(ALLOWED_USER_IDS or bot_store.get_closed_mode())
+        state = "включён" if effective else "выключен"
+        extra = " (задан TELEGRAM_ALLOWED_IDS в окружении)" if ALLOWED_USER_IDS else ""
+        await message.answer(f"Закрытый режим {state}{extra}. Использование: <code>/closed on|off</code>", parse_mode="HTML")
         return
     bot_store.set_closed_mode(arg == "on")
-    await message.answer("🔒 Закрытый режим включён: доступ только у разрешённых." if arg == "on" else "🔓 Бот открыт для всех.")
+    if arg == "on":
+        await message.answer("🔒 Закрытый режим включён: доступ только у разрешённых.")
+    elif ALLOWED_USER_IDS:
+        await message.answer("⚠️ Флаг в БД выключен, но доступ по-прежнему ограничен списком TELEGRAM_ALLOWED_IDS в окружении.")
+    else:
+        await message.answer("🔓 Бот открыт для всех.")
 
 
 @dp.message(Command("update"))
@@ -827,11 +854,12 @@ async def fetch_info(message: Message, raw_url: str, status_text: str = "Пол�
         f"<i>{status_text}</i>",
         parse_mode="HTML"
     )
+    identity = resolve_identity(message.from_user.id) if message.from_user else Identity(tg_id=0, role=BOT_DEFAULT_ROLE)
     try:
-        info = await downloader_manager.get_video_info(url)
+        info = await downloader_manager.get_video_info(url, allow_cookies=cookies_allowed_for_role(identity.role))
     except Exception as e:
         await status_msg.edit_text(
-            f"❌ <b>Ошибка анализа ссылки:</b>\n<code>{html.escape(str(e)[-600:])}</code>",
+            f"❌ <b>Ошибка анализа ссылки:</b>\n<code>{html.escape(sanitize_error_text(str(e))[-600:])}</code>",
             parse_mode="HTML"
         )
         return None
@@ -1304,7 +1332,7 @@ async def download_and_send_single(
                                 width=width, height=height, duration=duration, reply_to=reply_to)
 
         file_id = extract_file_id(sent, kind)
-        if cache_key and file_id and not library:
+        if cache_key and file_id and not library and not _cookies_configured():
             bot_store.cache_put(cache_key, kind, file_id, final_size, title, source_url or url)
         bot_store.record_event(user_id, size=final_size)
         if library:
@@ -1353,15 +1381,20 @@ async def _download_slides(todo: List[Dict[str, Any]], job_id: str, owner_id: st
         task_ids.append(task_id)
         is_photo = slot["kind"] == "photo"
         try:
+            safe_entry_url = await validate_public_url(entry["url"])
+            safe_photo_url = None
+            if is_photo:
+                raw_photo = entry.get("direct_url") or safe_entry_url
+                safe_photo_url = await validate_public_url(raw_photo)
             await downloader_manager.start_download(
                 task_id=task_id,
-                url=entry["url"],
+                url=safe_entry_url,
                 title=entry.get("title") or f"Слайд {idx}",
                 mode="photo" if is_photo else "single",
                 quality="720",
                 video_format="mp4",
                 is_photo=is_photo,
-                photo_url=(entry.get("direct_url") or entry["url"]) if is_photo else None,
+                photo_url=safe_photo_url,
                 playlist_title=library_title,
                 playlist_index=idx if library_title else None,
                 user_id=owner_id,
@@ -1513,7 +1546,7 @@ async def send_carousel(bot: Bot, msg: Message, tg_id: int, data: Dict[str, Any]
             except Exception:
                 pass
             try:
-                total_bytes += await _send_slides(bot, chat_id, slots, caption, save_ids=not library,
+                total_bytes += await _send_slides(bot, chat_id, slots, caption, save_ids=(not library and not _cookies_configured()),
                                                   source_url=source_url, title=title)
                 break
             except TelegramBadRequest:
@@ -1580,7 +1613,7 @@ async def _execute_action(bot: Bot, msg: Message, tg_id: int, session_key: str, 
         except Exception as e:
             print(f"[Bot Error] carousel: {e}")
             try:
-                await msg.edit_text(f"❌ <b>Не удалось отправить слайды:</b>\n<code>{html.escape(str(e)[-600:])}</code>", parse_mode="HTML")
+                await msg.edit_text(f"❌ <b>Не удалось отправить слайды:</b>\n<code>{html.escape(sanitize_error_text(str(e))[-600:])}</code>", parse_mode="HTML")
             except Exception:
                 pass
         return
@@ -1626,19 +1659,23 @@ async def _execute_action(bot: Bot, msg: Message, tg_id: int, session_key: str, 
             item_action = "photo" if item.get("is_photo") else ("audio" if is_audio else "video")
             item_id = item.get("id")
             try:
+                safe_item_url = await validate_public_url(item_url)
+                safe_item_photo_url = None
+                if item_action == "photo" and item.get("direct_url"):
+                    safe_item_photo_url = await validate_public_url(item["direct_url"])
                 success = await download_and_send_single(
                     bot=bot,
                     chat_id=chat_id,
                     user_id=tg_id,
-                    url=item_url,
+                    url=safe_item_url,
                     title=item_title,
                     action=item_action,
                     quality="720",
                     status_msg=None,
-                    photo_url=item.get("direct_url") if item_action == "photo" else None,
+                    photo_url=safe_item_photo_url,
                     cache_key=make_cache_key(f"{data.get('platform_id', 'web')}:{item_id}", item_action,
                                              make_variant(item_action, "720", lang)) if item_id else None,
-                    source_url=normalize_url(item_url),
+                    source_url=normalize_url(safe_item_url),
                 )
             except Exception as item_err:
                 # One broken item must not abort the rest of the playlist.
@@ -1682,11 +1719,12 @@ async def _execute_action(bot: Bot, msg: Message, tg_id: int, session_key: str, 
         pass
 
     try:
+        safe_url = await validate_public_url(url)
         await download_and_send_single(
             bot=bot,
             chat_id=chat_id,
             user_id=tg_id,
-            url=url,
+            url=safe_url,
             title=title,
             action=action,
             quality=quality,
@@ -1704,12 +1742,16 @@ async def _execute_action(bot: Bot, msg: Message, tg_id: int, session_key: str, 
             pass
     except Exception as e:
         print(f"[Bot Error] {e}")
-        safe_err = html.escape(str(e)[-600:])
+        safe_err = html.escape(sanitize_error_text(str(e))[-600:])
+        web_btn_url = format_web_button_url(url)
+        extra = (
+            f"\n\nВы можете открыть ссылку напрямую в веб-интерфейсе:\n"
+            f"<a href=\"{html.escape(web_btn_url, quote=True)}\">{html.escape(WEB_BASE_URL)}</a>"
+            if web_btn_url else ""
+        )
         try:
             await msg.edit_text(
-                f"❌ <b>Не удалось отправить файл:</b>\n<code>{safe_err}</code>\n\n"
-                f"Вы можете открыть ссылку напрямую в веб-интерфейсе:\n"
-                f"<a href=\"{html.escape(WEB_BASE_URL + '?url=' + urllib.parse.quote(url, safe=''), quote=True)}\">{html.escape(WEB_BASE_URL)}</a>",
+                f"❌ <b>Не удалось отправить файл:</b>\n<code>{safe_err}</code>{extra}",
                 parse_mode="HTML"
             )
         except Exception:
@@ -1739,6 +1781,10 @@ async def handle_callback_download(callback: CallbackQuery, bot: Bot):
     elif act_type in ("car_all", "car_one"):
         session_key, action = parts[2], act_type
     elif act_type == "cancel":
+        cancel_data = pending_downloads.get(parts[2])
+        if cancel_data and cancel_data.get("owner") not in (None, callback.from_user.id):
+            await callback.answer("Эта кнопка предназначена для другого пользователя.", show_alert=True)
+            return
         pending_downloads.pop(parts[2], None)
         await callback.message.edit_text("❌ Загрузка отменена.")
         await callback.answer("Отменено")
@@ -1776,13 +1822,22 @@ async def handle_callback_download(callback: CallbackQuery, bot: Bot):
 # ---------------------------------------------------------------------------
 @dp.inline_query()
 async def handle_inline_query(inline_query: InlineQuery):
+    if not inline_limiter.hit(str(inline_query.from_user.id)):
+        await inline_query.answer([], cache_time=10, is_personal=True)
+        return
     url = extract_url(inline_query.query)
     if not url:
         await inline_query.answer([], cache_time=5, is_personal=True)
         return
+    identity = resolve_identity(inline_query.from_user.id)
     source = normalize_url(url)
     results = []
-    for i, entry in enumerate(bot_store.cache_find_by_source(source)[:10]):
+    for entry in bot_store.cache_find_by_source(source)[:10]:
+        if entry["kind"] == "video":
+            key_parts = (entry.get("key") or "").split("|")
+            variant = key_parts[2] if len(key_parts) >= 3 else ""
+            if variant.isdigit() and int(variant) > identity.max_height:
+                continue
         rid = hashlib.sha1(f"{entry['key']}".encode()).hexdigest()[:32]
         title = entry["title"] or "Медиа"
         size = f" · {human_mb(entry['size'])}" if entry["size"] else ""
@@ -1794,7 +1849,12 @@ async def handle_inline_query(inline_query: InlineQuery):
             results.append(InlineQueryResultCachedPhoto(id=rid, photo_file_id=entry["file_id"], title=title))
     button = None
     if not results:
-        token = bot_store.create_shortlink(url)
+        try:
+            safe_url = await validate_public_url(url)
+        except ValueError:
+            await inline_query.answer([], cache_time=30, is_personal=True)
+            return
+        token = bot_store.create_shortlink(safe_url)
         button = InlineQueryResultsButton(text="Скачать через бота", start_parameter=f"dl_{token}")
     await inline_query.answer(results, cache_time=30, is_personal=True, button=button)
 
@@ -1889,10 +1949,13 @@ async def run_webhook(bot: Bot) -> None:
     from aiohttp import web
     from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
+    secret = WEBHOOK_SECRET or secrets.token_urlsafe(32)
+    if not WEBHOOK_SECRET:
+        print("[Security] TELEGRAM_WEBHOOK_SECRET is not set — generated ephemeral secret for this process.")
     app = web.Application()
-    SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET or None).register(app, path=WEBHOOK_PATH)
+    SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=WEBHOOK_PATH)
     setup_application(app, dp, bot=bot)
-    await bot.set_webhook(f"{WEBHOOK_URL}{WEBHOOK_PATH}", secret_token=WEBHOOK_SECRET or None, drop_pending_updates=True)
+    await bot.set_webhook(f"{WEBHOOK_URL}{WEBHOOK_PATH}", secret_token=secret, drop_pending_updates=True)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, WEBHOOK_HOST, WEBHOOK_PORT).start()

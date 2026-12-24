@@ -9,6 +9,9 @@ __pycache__
 *.pyd
 .DS_Store
 *.log
+.env
+.env.*
+tests
 data
 downloads
 .idea

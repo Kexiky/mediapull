@@ -39,3 +39,8 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Desktop packaging artifacts
+build/
+dist/
+packaging/bin/

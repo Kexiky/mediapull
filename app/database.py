@@ -9,10 +9,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Iterator
 
+from app.local_config import default_app_data_dir
 from app.roles import ROLE_CONFIGS, CREATOR_USERNAME  # noqa: F401  (re-exported for backward compatibility)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = Path(os.getenv("MEDIAPULL_DATA_DIR") or (BASE_DIR / "data"))
+DATA_DIR = default_app_data_dir()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "mediapull.db"
 

@@ -15,14 +15,43 @@ from collections import deque
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
+from app.local_config import (
+    ALLOWED_COOKIE_BROWSERS,
+    bundle_dir,
+    default_app_data_dir,
+    default_downloads_dir,
+    is_frozen,
+    is_local_mode,
+    load_local_config,
+    subprocess_window_kwargs,
+)
 from app.roles import ROLE_CONFIGS, CREATOR_USERNAME
 
-if not shutil.which("ffmpeg"):
+
+def resolve_ffmpeg_dir() -> Optional[Path]:
+    """Locate ffmpeg/ffprobe: bundled bin/, system PATH, or static-ffmpeg."""
+    exe_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+    bundled_bin = bundle_dir() / "bin"
+    if (bundled_bin / exe_name).is_file():
+        bin_str = str(bundled_bin)
+        os.environ["PATH"] = bin_str + os.pathsep + os.environ.get("PATH", "")
+        return bundled_bin
+
+    existing = shutil.which("ffmpeg")
+    if existing:
+        return Path(existing).resolve().parent
+
     try:
         import static_ffmpeg
         static_ffmpeg.add_paths()
     except Exception:
         pass
+
+    after = shutil.which("ffmpeg")
+    return Path(after).resolve().parent if after else None
+
+
+FFMPEG_DIR = resolve_ffmpeg_dir()
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -32,16 +61,42 @@ except ImportError:
 import requests
 
 
+def _ytdlp_exe_name() -> str:
+    return "yt-dlp.exe" if sys.platform == "win32" else "yt-dlp"
+
+
+def managed_ytdlp_path() -> Path:
+    """Writable location for self-updated standalone yt-dlp binary."""
+    return default_app_data_dir() / "bin" / _ytdlp_exe_name()
+
+
+def bundled_ytdlp_path() -> Path:
+    """Read-only bundled yt-dlp binary inside a packaged app."""
+    return bundle_dir() / "bin" / _ytdlp_exe_name()
+
+
 def get_ytdlp_cmd() -> List[str]:
-    """Resolve yt-dlp command safely across virtualenvs and global PATH."""
-    scripts_dir = Path(sys.executable).parent
-    venv_exe = scripts_dir / ("yt-dlp.exe" if sys.platform == "win32" else "yt-dlp")
-    if venv_exe.exists():
-        return [str(venv_exe)]
+    """Resolve yt-dlp command across desktop bundles, virtualenvs, and global PATH."""
+    managed = managed_ytdlp_path()
+    if managed.is_file():
+        return [str(managed)]
+    bundled = bundled_ytdlp_path()
+    if bundled.is_file():
+        return [str(bundled)]
+    if not is_frozen():
+        scripts_dir = Path(sys.executable).parent
+        venv_exe = scripts_dir / _ytdlp_exe_name()
+        if venv_exe.exists():
+            return [str(venv_exe)]
+        which = shutil.which("yt-dlp")
+        if which:
+            return [which]
+        return [sys.executable, "-m", "yt_dlp"]
     which = shutil.which("yt-dlp")
     if which:
         return [which]
-    return [sys.executable, "-m", "yt_dlp"]
+    raise RuntimeError("yt-dlp binary not found")
+
 
 def cookies_allowed_for_role(role: str) -> bool:
     """Only use operator cookies for non-guests unless YTDLP_COOKIES_ALLOW_GUESTS is explicitly enabled."""
@@ -51,28 +106,57 @@ def cookies_allowed_for_role(role: str) -> bool:
 
 
 def get_ytdlp_global_args(include_cookies: bool = True) -> List[str]:
-    """Server-wide yt-dlp options from the environment: cookies (age-restricted / private media) and proxy.
-
-    Only the operator can set these (YTDLP_COOKIES_FILE, YTDLP_PROXY); nothing here is user-controlled.
-    """
+    """Server-wide or local-desktop yt-dlp options: ffmpeg location, cookies, and proxy."""
     args: List[str] = []
+    if (is_frozen() or is_local_mode()) and FFMPEG_DIR and FFMPEG_DIR.is_dir():
+        args += ["--ffmpeg-location", str(FFMPEG_DIR)]
     if include_cookies:
         cookies = os.getenv("YTDLP_COOKIES_FILE", "").strip()
         if cookies and os.path.isfile(cookies):
             args += ["--cookies", cookies]
+        browser = os.getenv("YTDLP_COOKIES_FROM_BROWSER", "").strip().lower()
+        if not browser and is_local_mode():
+            browser = str(load_local_config().get("cookies_from_browser", "") or "").strip().lower()
+        if browser and browser in ALLOWED_COOKIE_BROWSERS:
+            args += ["--cookies-from-browser", browser]
     proxy = os.getenv("YTDLP_PROXY", "").strip()
+    if not proxy and is_local_mode():
+        proxy = str(load_local_config().get("proxy", "") or "").strip()
     if proxy:
         args += ["--proxy", proxy]
     return args
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DOWNLOADS_DIR = Path(os.getenv("MEDIAPULL_DOWNLOADS_DIR") or (BASE_DIR / "downloads")).resolve()
+_LOCAL_CLEAN_DIRS = is_local_mode() and not os.getenv("MEDIAPULL_DOWNLOADS_DIR", "").strip()
+if _LOCAL_CLEAN_DIRS:
+    DOWNLOADS_DIR = Path(load_local_config()["downloads_dir"]).resolve()
+    _CACHE_BASE_DIR = default_app_data_dir().resolve()
+else:
+    DOWNLOADS_DIR = default_downloads_dir().resolve()
+    _CACHE_BASE_DIR = DOWNLOADS_DIR
 DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-THUMBNAILS_DIR = DOWNLOADS_DIR / ".thumbnails"
+THUMBNAILS_DIR = _CACHE_BASE_DIR / ".thumbnails"
 THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
-TEMP_DIR = DOWNLOADS_DIR / ".temp"
+TEMP_DIR = _CACHE_BASE_DIR / ".temp"
 META_CACHE_FILE = THUMBNAILS_DIR / "meta_cache.json"
+
+
+def get_downloads_dir() -> Path:
+    """Return the active downloads directory (may be changed at runtime in local mode)."""
+    return DOWNLOADS_DIR
+
+
+def set_downloads_dir(new_dir: Path) -> Path:
+    """Update the active downloads directory at runtime."""
+    global DOWNLOADS_DIR
+    resolved = Path(new_dir).expanduser().resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    if not resolved.is_dir():
+        raise ValueError("Указанный путь не является папкой")
+    DOWNLOADS_DIR = resolved
+    invalidate_usage()
+    return DOWNLOADS_DIR
 
 # Top-level folders of DOWNLOADS_DIR that belong to other owners (never part of the creator's own library).
 RESERVED_ROOT_DIRS = {"guests", "users", "temp_tg"}
@@ -821,7 +905,8 @@ def get_file_metadata(filepath: Path, base_dir: Optional[Path] = None) -> Dict[s
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=5
+                timeout=5,
+                **subprocess_window_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout:
                 data = json.loads(proc.stdout)
@@ -839,7 +924,8 @@ def get_file_metadata(filepath: Path, base_dir: Optional[Path] = None) -> Dict[s
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=8
+                timeout=8,
+                **subprocess_window_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout:
                 data = json.loads(proc.stdout)
@@ -946,6 +1032,7 @@ def _ffmpeg_to_file(input_args: List[str], out_path: Path, min_size: int = 1, ti
                 ["ffmpeg", "-nostdin", "-y", *input_args, str(tmp)],
                 capture_output=True,
                 timeout=timeout,
+                **subprocess_window_kwargs(),
             )
         if tmp.exists() and tmp.stat().st_size >= min_size:
             os.replace(tmp, out_path)
@@ -968,7 +1055,8 @@ def _probe_duration(filepath: Path) -> float:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=5
+            timeout=5,
+            **subprocess_window_kwargs(),
         )
         if proc.stdout.strip():
             return float(proc.stdout.strip())
@@ -1139,6 +1227,7 @@ async def terminate_process(proc: Optional["asyncio.subprocess.Process"], grace:
             killer = await asyncio.create_subprocess_exec(
                 "taskkill", "/PID", str(proc.pid), "/T", "/F",
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                **subprocess_window_kwargs(),
             )
             await killer.wait()
         else:
@@ -1229,12 +1318,28 @@ class DownloaderManager:
         self.tasks: Dict[str, TaskState] = {}
         self._semaphore = None
         self._info_semaphore = None
+        self._max_concurrent: Optional[int] = None
         self._bg_tasks: set = set()
+
+    def _default_max_concurrent(self) -> int:
+        env_val = os.getenv("MAX_CONCURRENT_DOWNLOADS", "").strip()
+        if env_val:
+            return max(1, int(env_val))
+        if is_local_mode():
+            return max(1, min(10, int(load_local_config().get("max_concurrent_downloads", 3))))
+        return 3
+
+    def set_max_concurrent(self, value: int) -> None:
+        clamped = max(1, min(10, int(value)))
+        self._max_concurrent = clamped
+        has_active = any(t.status in ("downloading", "converting") for t in self.tasks.values())
+        if not has_active:
+            self._semaphore = asyncio.Semaphore(clamped)
 
     @property
     def semaphore(self) -> asyncio.Semaphore:
         if self._semaphore is None:
-            max_c = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3"))
+            max_c = self._max_concurrent if self._max_concurrent is not None else self._default_max_concurrent()
             self._semaphore = asyncio.Semaphore(max(1, max_c))
         return self._semaphore
 
@@ -1411,7 +1516,8 @@ class DownloaderManager:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                **subprocess_window_kwargs(),
             )
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=info_timeout)
@@ -2010,6 +2116,7 @@ class DownloaderManager:
             stderr=asyncio.subprocess.STDOUT,
             env=sub_env,
             limit=1024 * 1024,
+            **subprocess_window_kwargs(),
         )
         state.process = proc
 
@@ -2145,7 +2252,12 @@ class DownloaderManager:
                 str(gif_path)
             ]
             try:
-                p_gif = await asyncio.create_subprocess_exec(*gif_cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                p_gif = await asyncio.create_subprocess_exec(
+                    *gif_cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    **subprocess_window_kwargs(),
+                )
                 state.process = p_gif
                 try:
                     await asyncio.wait_for(p_gif.wait(), timeout=600)
@@ -2441,7 +2553,8 @@ class DownloaderManager:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=8
+                timeout=8,
+                **subprocess_window_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout:
                 data = json.loads(proc.stdout)
@@ -2500,7 +2613,8 @@ class DownloaderManager:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=8
+                    timeout=8,
+                    **subprocess_window_kwargs(),
                 )
                 if proc.returncode == 0:
                     return proc.stdout
@@ -2535,7 +2649,8 @@ class DownloaderManager:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=8
+                    timeout=8,
+                    **subprocess_window_kwargs(),
                 )
                 if proc.returncode == 0:
                     return proc.stdout

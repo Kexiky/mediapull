@@ -67,10 +67,70 @@ function isAuthLocked() {
   return Boolean(currentUser && currentUser.auth_required && !currentUser.authenticated);
 }
 
+function getFileManagerName() {
+  if (currentUser && currentUser.file_manager_name) return currentUser.file_manager_name;
+  const plat = String(navigator.platform || navigator.userAgent || "").toLowerCase();
+  if (plat.includes("win")) return "Проводник";
+  if (plat.includes("mac")) return "Finder";
+  return "Файловый менеджер";
+}
+
+function getFileManagerButton() {
+  if (currentUser && currentUser.file_manager_button) return currentUser.file_manager_button;
+  const plat = String(navigator.platform || navigator.userAgent || "").toLowerCase();
+  if (plat.includes("win")) return "Проводник";
+  if (plat.includes("mac")) return "Finder";
+  return "Папка";
+}
+
+function getFileManagerInName() {
+  if (currentUser && currentUser.file_manager_in_name) return currentUser.file_manager_in_name;
+  const plat = String(navigator.platform || navigator.userAgent || "").toLowerCase();
+  if (plat.includes("win")) return "в Проводнике";
+  if (plat.includes("mac")) return "в Finder";
+  return "в папке";
+}
+
+function updateFileManagerLabels() {
+  const fmBtn = getFileManagerButton();
+  const fmIn = getFileManagerInName();
+  const openBtn = document.getElementById("btnOpenFolder");
+  if (openBtn) openBtn.title = `Открыть папку с загрузками ${fmIn}`;
+  const openQuick = document.getElementById("btnLocalFolderOpen");
+  if (openQuick) openQuick.title = `Открыть папку ${fmIn}`;
+  const plReveal = document.getElementById("btnPlaylistBannerReveal");
+  if (plReveal) plReveal.title = `Показать папку ${fmIn}`;
+  document.querySelectorAll(".js-fm-btn-label").forEach(el => { el.innerText = fmBtn; });
+  document.querySelectorAll(".js-fm-reveal-label").forEach(el => { el.innerText = `Показать ${fmIn}`; });
+}
+
+function updateLocalFolderUI(dirPath) {
+  const bar = document.getElementById("localFolderBar");
+  const pathEl = document.getElementById("localFolderPath");
+  const subtitle = document.getElementById("historySubtitle");
+  const isLocalApp = Boolean(currentUser && currentUser.local_mode);
+  if (bar) bar.style.display = isLocalApp ? "flex" : "none";
+  const resolved = dirPath || currentUser?.downloads_dir || "";
+  if (pathEl && resolved) {
+    pathEl.innerText = resolved;
+    pathEl.title = resolved;
+  }
+  if (subtitle) {
+    subtitle.innerText = isLocalApp && resolved
+      ? `Папка загрузок: ${resolved}`
+      : "Все скачанные видео и аудио хранятся локально на сервере";
+  }
+}
+
 function applyAccessState() {
   const locked = isAuthLocked();
+  const isLocalApp = Boolean(currentUser && currentUser.local_mode);
   document.body.classList.toggle("is-remote-client", currentUser.local_desktop === false);
+  document.body.classList.toggle("is-local-app", isLocalApp);
   document.body.classList.toggle("auth-locked", locked);
+
+  updateFileManagerLabels();
+  updateLocalFolderUI(currentUser?.downloads_dir);
 
   const inviteGroup = document.getElementById("regInviteGroup");
   if (inviteGroup) {
@@ -140,7 +200,13 @@ function updateProfileUI() {
   const btn = document.getElementById("btnUserProfile");
   if (!btn) return;
 
-  if (currentUser && currentUser.role !== "guest") {
+  if (currentUser && currentUser.local_mode) {
+    btn.className = "btn-navbar-profile admin";
+    if (avatar) avatar.innerHTML = mdIcon("settings", "sm");
+    if (name) name.innerText = "Настройки";
+    if (tier) tier.innerHTML = `${mdIcon("computer", "xs")}<span>Локальный ПК</span>`;
+    btn.title = "Настройки локального приложения (папка загрузок, cookies, yt-dlp)";
+  } else if (currentUser && currentUser.role !== "guest") {
     btn.className = `btn-navbar-profile ${currentUser.role_badge_class || 'user'}`;
     if (avatar) avatar.innerHTML = mdIcon(getRoleIconName(currentUser.role), "sm filled");
     if (name) name.innerText = currentUser.username;
@@ -157,11 +223,143 @@ function updateProfileUI() {
 }
 
 function handleUserProfileClick() {
-  if (currentUser && currentUser.role !== "guest") {
+  if (currentUser && currentUser.local_mode) {
+    openLocalSettingsModal();
+  } else if (currentUser && currentUser.role !== "guest") {
     openCabinetModal();
   } else {
     openAuthModal('login');
   }
+}
+
+// Local / Desktop Settings Modal
+async function openLocalSettingsModal() {
+  const modal = document.getElementById("localSettingsModal");
+  if (!modal) return;
+  modal.style.display = "flex";
+  try {
+    const res = await fetch("/api/local/settings");
+    if (!res.ok) return;
+    const data = await res.json();
+    const dirInput = document.getElementById("localDownloadsDirInput");
+    const browserSel = document.getElementById("localCookiesBrowserSelect");
+    const maxSel = document.getElementById("localMaxConcurrentSelect");
+    const proxyInput = document.getElementById("localProxyInput");
+    const autoCheck = document.getElementById("localAutoUpdateCheck");
+    const verEl = document.getElementById("localYtdlpVersion");
+    const ffmpegEl = document.getElementById("localFfmpegStatus");
+    if (dirInput) dirInput.value = data.downloads_dir || "";
+    if (browserSel) browserSel.value = data.cookies_from_browser || "";
+    if (maxSel) maxSel.value = String(data.max_concurrent_downloads || 3);
+    if (proxyInput) proxyInput.value = data.proxy || "";
+    if (autoCheck) autoCheck.checked = Boolean(data.auto_update_ytdlp);
+    if (verEl) verEl.innerText = data.ytdlp_version || "unknown";
+    if (ffmpegEl) ffmpegEl.innerText = data.ffmpeg_available ? "OK" : "Не найден";
+  } catch (e) {
+    showToast("Не удалось загрузить настройки", "error");
+  }
+}
+
+function closeLocalSettingsModal() {
+  const modal = document.getElementById("localSettingsModal");
+  if (modal) modal.style.display = "none";
+}
+
+async function pickLocalFolderQuick() {
+  try {
+    const pickRes = await fetch("/api/local/pick-folder", { method: "POST" });
+    if (!pickRes.ok) {
+      showToast("Не удалось открыть выбор папки", "error");
+      return;
+    }
+    const pickData = await pickRes.json();
+    if (!pickData.selected) return;
+    const saveRes = await fetch("/api/local/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ downloads_dir: pickData.selected })
+    });
+    const saveData = await saveRes.json();
+    if (!saveRes.ok) {
+      showToast(saveData.detail || "Ошибка сохранения папки", "error");
+      return;
+    }
+    currentUser.downloads_dir = saveData.downloads_dir;
+    updateLocalFolderUI(saveData.downloads_dir);
+    showToast(`Папка загрузок изменена: ${saveData.downloads_dir}`, "success");
+    loadHistoryFiles(true);
+  } catch (err) {
+    showToast("Ошибка: " + err.message, "error");
+  }
+}
+
+async function pickFolderIntoSettings() {
+  try {
+    const res = await fetch("/api/local/pick-folder", { method: "POST" });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.selected) {
+      const dirInput = document.getElementById("localDownloadsDirInput");
+      if (dirInput) dirInput.value = data.selected;
+    }
+  } catch (err) {
+    showToast("Ошибка: " + err.message, "error");
+  }
+}
+
+async function saveLocalSettings() {
+  const payload = {
+    downloads_dir: document.getElementById("localDownloadsDirInput")?.value.trim() || undefined,
+    cookies_from_browser: document.getElementById("localCookiesBrowserSelect")?.value ?? "",
+    max_concurrent_downloads: parseInt(document.getElementById("localMaxConcurrentSelect")?.value || "3", 10),
+    proxy: document.getElementById("localProxyInput")?.value.trim() ?? "",
+    auto_update_ytdlp: Boolean(document.getElementById("localAutoUpdateCheck")?.checked)
+  };
+  try {
+    const res = await fetch("/api/local/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(data.detail || "Не удалось сохранить настройки", "error");
+      return;
+    }
+    currentUser.downloads_dir = data.downloads_dir;
+    updateLocalFolderUI(data.downloads_dir);
+    closeLocalSettingsModal();
+    showToast("Настройки сохранены", "success");
+    loadHistoryFiles(true);
+  } catch (err) {
+    showToast("Ошибка: " + err.message, "error");
+  }
+}
+
+async function triggerLocalYtdlpUpdate() {
+  const btn = document.getElementById("btnLocalUpdateYtdlp");
+  const verEl = document.getElementById("localYtdlpVersion");
+  if (btn) btn.disabled = true;
+  showToast("Проверка и обновление yt-dlp...", "info");
+  try {
+    const res = await fetch("/api/local/ytdlp-update", { method: "POST" });
+    const data = await res.json();
+    if (verEl && data.version) verEl.innerText = data.version;
+    showToast(data.message || "Готово", res.ok ? "success" : "error");
+  } catch (err) {
+    showToast("Ошибка обновления: " + err.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function openLocalDataDir() {
+  try {
+    const res = await fetch("/api/local/open-data-dir", { method: "POST" });
+    if (res.ok) {
+      showToast(`Папка данных открыта ${getFileManagerInName()}`, "success");
+    }
+  } catch (_) {}
 }
 
 // Unified Auth Modal (Login / Register)
@@ -2187,6 +2385,12 @@ function updateSingleInlineProgress(task) {
     const completedActions = document.getElementById("singleProgCompletedActions");
     if (completedActions) {
       completedActions.style.display = "block";
+      const bannerSpan = completedActions.querySelector(".inline-completed-banner span");
+      if (bannerSpan) {
+        bannerSpan.innerText = (currentUser && currentUser.local_mode)
+          ? "Файл успешно скачан и сохранён в вашу папку загрузок!"
+          : "Файл успешно скачан и сохранен в «Моих файлах»!";
+      }
     }
 
     const btnPlay = document.getElementById("btnSingleInlinePlay");
@@ -2196,8 +2400,21 @@ function updateSingleInlineProgress(task) {
 
     const btnSave = document.getElementById("btnSingleInlineSave");
     if (btnSave) {
-      btnSave.href = `/api/files/${encodeURIComponent(task.filename)}`;
-      btnSave.download = task.filename;
+      const saveSpan = btnSave.querySelector("span");
+      if (currentUser && currentUser.local_mode) {
+        btnSave.href = "#";
+        btnSave.removeAttribute("download");
+        if (saveSpan) saveSpan.innerText = `Показать ${getFileManagerInName()}`;
+        btnSave.onclick = (ev) => {
+          ev.preventDefault();
+          revealInFinder(task.filename);
+        };
+      } else {
+        btnSave.href = `/api/files/${encodeURIComponent(task.filename)}`;
+        btnSave.download = task.filename;
+        if (saveSpan) saveSpan.innerText = "Сохранить на компьютер";
+        btnSave.onclick = null;
+      }
     }
   } else if (task.status === "error" || task.status === "cancelled") {
     const cancelBtn = document.getElementById("btnSingleCancel");
@@ -2735,12 +2952,12 @@ function toggleCardSelection(filename, event) {
   renderHistoryCards();
 }
 
-// Finder actions
+// File manager actions (Finder / Explorer / xdg-open)
 async function openDownloadsFolder() {
   try {
     const res = await fetch("/api/open-folder", { method: "POST" });
     if (res.ok) {
-      showToast("Папка загрузок открыта в Finder", "success");
+      showToast(`Папка загрузок открыта ${getFileManagerInName()}`, "success");
     } else {
       showToast("Не удалось открыть папку", "error");
     }
@@ -2753,9 +2970,9 @@ async function revealInFinder(filename) {
   try {
     const res = await fetch(`/api/reveal/${encodeURIComponent(filename)}`, { method: "POST" });
     if (res.ok) {
-      showToast("Файл показан в Finder", "success");
+      showToast(`Файл показан ${getFileManagerInName()}`, "success");
     } else {
-      showToast("Не удалось показать файл в Finder", "error");
+      showToast(`Не удалось показать файл ${getFileManagerInName()}`, "error");
     }
   } catch (err) {
     showToast("Ошибка: " + err.message, "error");
@@ -3149,9 +3366,9 @@ function renderHistoryCards() {
 
         <div class="yt-card-actions">
           ${playActionBtn}
-          <button type="button" class="btn-card-reveal" title="Показать в Finder на Mac" onclick="revealInFinder(${jsArg(f.filename)})">
+          <button type="button" class="btn-card-reveal" title="Показать ${escapeHtml(getFileManagerInName())}" onclick="revealInFinder(${jsArg(f.filename)})">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-            <span>Finder</span>
+            <span>${escapeHtml(getFileManagerButton())}</span>
           </button>
           <a href="/api/files/${encodedName}" download="${escapeHtml(f.filename)}" class="btn-yt-download" title="Сохранить файл на диск">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
@@ -3208,9 +3425,9 @@ function createPlaylistCardElement(pl) {
           <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
           <span>Открыть</span>
         </button>
-        <button type="button" class="btn-card-reveal" title="Показать папку в Finder на Mac" onclick="event.stopPropagation(); openPlaylistInFinder(${jsArg(pl.folder_name)})">
+        <button type="button" class="btn-card-reveal" title="Показать папку ${escapeHtml(getFileManagerInName())}" onclick="event.stopPropagation(); openPlaylistInFinder(${jsArg(pl.folder_name)})">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-          <span>Finder</span>
+          <span>${escapeHtml(getFileManagerButton())}</span>
         </button>
         <button type="button" class="btn-yt-download" title="Скачать ZIP архивом" onclick="event.stopPropagation(); downloadPlaylistZipDirect(${jsArg(pl.folder_name)})">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
@@ -3253,7 +3470,7 @@ async function openPlaylistInFinder(folderName) {
       body: JSON.stringify({ subfolder: folderName })
     });
     if (res.ok) {
-      showToast("Папка плейлиста открыта в Finder", "success");
+      showToast(`Папка плейлиста открыта ${getFileManagerInName()}`, "success");
     } else {
       showToast("Не удалось открыть папку плейлиста", "error");
     }

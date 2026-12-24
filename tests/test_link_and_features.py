@@ -104,7 +104,7 @@ def test_subtitles_mode_is_validated_like_everything_else():
             trim_start=None, trim_end=None, subtitles_lang="ru --exec x", role="user")
 
 
-def test_subtitles_download_command_skips_the_media(monkeypatch):
+def test_subtitles_download_command_skips_the_media(monkeypatch, no_dns):
     """The yt-dlp command for a subtitles request must not download video or thumbnails."""
     captured = {}
 

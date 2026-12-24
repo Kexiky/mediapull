@@ -144,7 +144,7 @@ def test_task_logs_are_bounded_and_prune_uses_finish_time():
     assert "t1" not in mgr.tasks
 
 
-def test_per_user_active_task_limit():
+def test_per_user_active_task_limit(no_dns):
     async def scenario():
         mgr = DownloaderManager()
 
@@ -162,7 +162,7 @@ def test_per_user_active_task_limit():
     asyncio.run(scenario())
 
 
-def test_download_rejects_option_like_url_and_bad_options():
+def test_download_rejects_option_like_url_and_bad_options(no_dns):
     async def scenario():
         mgr = DownloaderManager()
         for bad in ({"url": "--exec=calc"}, {"url": "https://x.example/a", "quality": "../../etc"},
@@ -182,7 +182,8 @@ pytest.importorskip("yt_dlp")
 
 
 @pytest.fixture
-def media_server(tmp_path):
+def media_server(tmp_path, monkeypatch):
+    monkeypatch.setattr(downloader, "ALLOW_PRIVATE_URLS", True)
     video = tmp_path / "srv" / "clip.mp4"
     video.parent.mkdir()
     res = subprocess.run(

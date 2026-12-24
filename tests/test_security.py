@@ -339,3 +339,111 @@ def test_delete_playlist_only_direct_folders(client):
     assert client.delete("/api/playlist/A/B").status_code == 404
     assert client.delete("/api/playlist/%2E%2E").status_code in (404, 405)
     assert root.exists()
+
+
+# ---------------------------------------------------------------------------
+# Additional security hardening regression tests
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("ip_str", [
+    "64:ff9b::127.0.0.1",      # NAT64
+    "64:ff9b:1::10.0.0.1",     # NAT64 local-use
+    "2002:7f00:0001::1",       # 6to4 -> 127.0.0.1
+    "2001:0000:4136:e378:8000:63bf:80ff:fffe",  # Teredo -> client 127.0.0.1 (~0x80ffffff)
+    "::ffff:169.254.169.254",  # IPv4-mapped link-local
+])
+def test_is_public_ip_rejects_embedded_private_ipv6(ip_str):
+    assert downloader._is_public_ip(ip_str) is False
+
+
+def test_downloader_start_download_rejects_private_urls():
+    import asyncio
+
+    async def scenario():
+        mgr = downloader.DownloaderManager()
+        with pytest.raises(ValueError):
+            await mgr.start_download("ssrf1", "http://127.0.0.1:8000/api/health", "x", user_id="guest_" + "a" * 16, role="guest")
+        with pytest.raises(ValueError):
+            await mgr.start_download(
+                "ssrf2", "http://169.254.169.254/latest/meta-data/", "x", user_id="guest_" + "a" * 16, role="guest"
+            )
+
+    asyncio.run(scenario())
+
+
+def test_creator_cannot_traverse_into_users_or_guests_folders():
+    (DOWNLOADS_DIR / "users" / "alice").mkdir(parents=True, exist_ok=True)
+    (DOWNLOADS_DIR / "users" / "alice" / "p.mp4").write_bytes(b"x")
+    (DOWNLOADS_DIR / "guests" / "guest_1234567890").mkdir(parents=True, exist_ok=True)
+    (DOWNLOADS_DIR / "guests" / "guest_1234567890" / "g.mp4").write_bytes(b"x")
+    assert resolve_download_path("users/alice/p.mp4", "kexiky") is None
+    assert resolve_download_path("guests/guest_1234567890/g.mp4", "kexiky") is None
+
+
+def test_extract_subtitle_vtt_blocks_unrelated_sibling_vtt(client):
+    me, root = _guest_with_file(client, name="video.mp4")
+    (root / "other.en.vtt").write_text("WEBVTT\n\nother")
+    (root / "video.en.vtt").write_text("WEBVTT\n\nmine")
+    r_bad = client.get("/api/subtitles-track", params={"filename": "video.mp4", "track_id": "other.en.vtt"})
+    assert r_bad.status_code == 404
+    r_ok = client.get("/api/subtitles-track", params={"filename": "video.mp4", "track_id": "video.en.vtt"})
+    assert r_ok.status_code == 200 and "mine" in r_ok.text
+
+
+def test_lang_regex_rejects_wildcards():
+    for bad in (".*", "en.*", "-en", "en,ru,de,fr,es,it"):
+        with pytest.raises(ValueError):
+            opts(subtitles_lang=bad)
+
+
+def test_sanitize_error_text_redacts_creds_and_paths(monkeypatch):
+    monkeypatch.setenv("YTDLP_PROXY", "http://alice:s3cr3t@proxy.example:8080")
+    monkeypatch.setenv("YTDLP_COOKIES_FILE", "/etc/secret/cookies.txt")
+    raw = f"ERROR: Failed via http://alice:s3cr3t@proxy.example:8080 with /etc/secret/cookies.txt at {DOWNLOADS_DIR}/x.mp4"
+    clean = downloader.sanitize_error_text(raw)
+    assert "s3cr3t" not in clean
+    assert "/etc/secret/cookies.txt" not in clean
+    assert str(DOWNLOADS_DIR) not in clean
+    assert "<proxy>" in clean and "<cookies>" in clean and "<downloads>" in clean
+
+
+def test_client_ip_uses_rightmost_untrusted_hop(monkeypatch):
+    from types import SimpleNamespace
+    from app import ratelimit
+
+    monkeypatch.setattr(ratelimit, "TRUST_PROXY", True)
+    monkeypatch.setenv("MEDIAPULL_TRUSTED_PROXY_HOPS", "1")
+    req = SimpleNamespace(
+        headers={"x-forwarded-for": "1.2.3.4, 198.51.100.7"},
+        client=SimpleNamespace(host="10.0.0.1"),
+    )
+    assert ratelimit.client_ip(req) == "198.51.100.7"
+    monkeypatch.setenv("MEDIAPULL_TRUSTED_PROXY_HOPS", "2")
+    assert ratelimit.client_ip(req) == "1.2.3.4"
+
+
+def test_csrf_rejects_cross_origin_mutating_requests(client):
+    r_post = client.post("/api/auth/logout", headers={"Origin": "https://evil.example"})
+    assert r_post.status_code == 403
+    r_del = client.delete("/api/history/nonexistent.mp4", headers={"Referer": "https://evil.example/page"})
+    assert r_del.status_code == 403
+    r_ok = client.post("/api/auth/logout", headers={"Origin": "http://testserver"})
+    assert r_ok.status_code == 200
+
+
+def test_head_playlist_zip_does_not_build_archive(client):
+    me, root = _guest_with_file(client)
+    (root / "PL").mkdir()
+    (root / "PL" / "1.mp4").write_bytes(b"hello")
+    r = client.head("/api/playlist/zip/PL")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "application/zip"
+    assert not (DOWNLOADS_DIR / ".temp").exists() or list((DOWNLOADS_DIR / ".temp").glob("*.zip")) == []
+
+
+def test_change_password_reissues_valid_cookie(client):
+    register(client, "pwuser", "oldpass1")
+    r = client.post("/api/auth/change-password", json={"old_password": "oldpass1", "new_password": "newpass2"})
+    assert r.status_code == 200
+    assert "mediapull_auth" in r.headers.get("set-cookie", "")
+    me = client.get("/api/auth/me").json()
+    assert me["username"] == "pwuser" and me["role"] == "user"

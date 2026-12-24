@@ -9,12 +9,26 @@ from fastapi import Request
 TRUST_PROXY = os.getenv("MEDIAPULL_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _trusted_proxy_hops() -> int:
+    try:
+        return max(1, int(os.getenv("MEDIAPULL_TRUSTED_PROXY_HOPS", "1")))
+    except ValueError:
+        return 1
+
+
 def client_ip(request: Request) -> str:
-    """Best-effort client address. X-Forwarded-For is honoured only when MEDIAPULL_TRUST_PROXY is set."""
+    """Best-effort client address.
+
+    X-Forwarded-For is honoured only when MEDIAPULL_TRUST_PROXY is set, and we select
+    the rightmost untrusted hop (counting MEDIAPULL_TRUSTED_PROXY_HOPS from the right)
+    so a client cannot spoof the leftmost entry to bypass rate limits.
+    """
     if TRUST_PROXY:
         fwd = request.headers.get("x-forwarded-for", "")
-        if fwd:
-            return fwd.split(",")[0].strip() or "unknown"
+        parts = [p.strip() for p in fwd.split(",") if p.strip()]
+        if parts:
+            hops = _trusted_proxy_hops()
+            return parts[-hops] if len(parts) >= hops else parts[0]
     return request.client.host if request.client else "unknown"
 
 

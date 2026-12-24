@@ -10,9 +10,15 @@ from typing import Dict, Any, Optional
 from fastapi import Depends, HTTPException, Request
 
 from app.database import get_user_by_id, ROLE_CONFIGS, CREATOR_USERNAME, DATA_DIR
-from app.ratelimit import SlidingWindowLimiter, client_ip
+from app.local_config import is_local_mode
+from app.ratelimit import SlidingWindowLimiter, client_ip, is_local_request
 
 GUEST_ID_RE = re.compile(r"^guest_[a-f0-9]{10,32}$")
+
+
+def local_mode_enabled() -> bool:
+    """When enabled, loopback requests act directly as the local owner without login/quotas/TTL."""
+    return is_local_mode()
 
 
 def require_auth_enabled() -> bool:
@@ -167,6 +173,18 @@ def get_current_user(request: Request) -> Dict[str, Any]:
     Extract user info from cookies or headers.
     Returns a unified user dict with role, storage quota, and TTL info.
     """
+    # 0. Single-user local / desktop mode: only allow loopback clients
+    if local_mode_enabled():
+        if not is_local_request(request):
+            raise HTTPException(status_code=403, detail="Локальный режим доступен только с этого компьютера")
+        return _build_user(
+            user_id=CREATOR_USERNAME,
+            db_id=None,
+            username="Локальный ПК",
+            role="admin",
+            created_at=None,
+        )
+
     # 1. Authenticated user token
     auth_cookie = request.cookies.get("mediapull_auth")
     auth_header = request.headers.get("X-MediaPull-Token")

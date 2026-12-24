@@ -20,14 +20,24 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 from starlette.datastructures import MutableHeaders
 
+import app.downloader as dl
 from app.downloader import (
-    downloader_manager, DOWNLOADS_DIR, TEMP_DIR, DownloadLimitError, resolve_download_path,
+    downloader_manager, DownloadLimitError, resolve_download_path,
     get_user_disk_usage, format_size, remove_user_files, assert_public_host, validate_media_url,
     cookies_allowed_for_role,
 )
 from app.auth import (
     create_user_token, verify_user_token, current_user, require_access, require_admin, require_registered,
-    public_user, require_auth_enabled, invite_only_enabled, TOKEN_MAX_AGE_SECONDS,
+    public_user, require_auth_enabled, invite_only_enabled, local_mode_enabled, TOKEN_MAX_AGE_SECONDS,
+)
+from app.local_config import (
+    ALLOWED_COOKIE_BROWSERS,
+    bundle_dir,
+    is_frozen,
+    load_local_config,
+    pick_folder_dialog,
+    platform_file_manager,
+    save_local_config,
 )
 from app.database import (
     init_db, register_user, register_user_with_invite, authenticate_user, update_user_password,
@@ -35,7 +45,7 @@ from app.database import (
     create_telegram_link_code, get_user_telegram_id, unlink_telegram, LINK_CODE_TTL_SECONDS,
     create_invite_code, list_invite_codes, delete_invite_code,
 )
-from app.updater import auto_update_enabled, ytdlp_update_loop
+from app.updater import auto_update_enabled, update_ytdlp, ytdlp_update_loop, ytdlp_version
 from app.cleanup import cleanup_loop, cleanup_expired_files
 from app.ratelimit import SlidingWindowLimiter, TRUST_PROXY, client_ip, is_local_request, request_is_https
 
@@ -183,9 +193,10 @@ class SecurityHeadersMiddleware:
 
 app.add_middleware(SecurityHeadersMiddleware)
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+BASE_DIR = bundle_dir()
 STATIC_DIR = BASE_DIR / "static"
-STATIC_DIR.mkdir(parents=True, exist_ok=True)
+if not is_frozen():
+    STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -363,6 +374,14 @@ class OpenFolderRequest(BaseModel):
     subfolder: Optional[str] = Field(default=None, max_length=1024)
 
 
+class LocalSettingsUpdate(BaseModel):
+    downloads_dir: Optional[str] = Field(default=None, max_length=1024)
+    cookies_from_browser: Optional[str] = Field(default=None, max_length=32)
+    proxy: Optional[str] = Field(default=None, max_length=512)
+    auto_update_ytdlp: Optional[bool] = None
+    max_concurrent_downloads: Optional[int] = Field(default=None, ge=1, le=10)
+
+
 # ---------------------------------------------------------------------------
 # Health & auth
 # ---------------------------------------------------------------------------
@@ -377,12 +396,19 @@ async def get_auth_me(request: Request, user: Dict[str, Any] = Depends(current_u
     auth_req = require_auth_enabled()
     inv_only = invite_only_enabled()
     is_local = is_local_request(request)
+    is_local_app = local_mode_enabled()
+    fm = platform_file_manager()
     if auth_req and user["role"] == "guest":
         return JSONResponse({
             "authenticated": False,
             "auth_required": True,
             "invite_only": inv_only,
             "local_desktop": is_local,
+            "local_mode": is_local_app,
+            "platform_os": fm["os"],
+            "file_manager_name": fm["name"],
+            "file_manager_button": fm["button"],
+            "file_manager_in_name": fm["in_name"],
             "role": "guest",
             "user_id": "guest",
             "username": "Гость",
@@ -393,6 +419,13 @@ async def get_auth_me(request: Request, user: Dict[str, Any] = Depends(current_u
     payload["auth_required"] = auth_req
     payload["invite_only"] = inv_only
     payload["local_desktop"] = is_local
+    payload["local_mode"] = is_local_app
+    payload["platform_os"] = fm["os"]
+    payload["file_manager_name"] = fm["name"]
+    payload["file_manager_button"] = fm["button"]
+    payload["file_manager_in_name"] = fm["in_name"]
+    if is_local and is_local_app:
+        payload["downloads_dir"] = str(dl.get_downloads_dir())
     payload["used_bytes"] = usage["total_bytes"]
     payload["file_count"] = usage["file_count"]
     payload["used_size_str"] = usage["total_size_str"]
@@ -583,7 +616,7 @@ async def admin_trigger_cleanup(_admin: Dict[str, Any] = Depends(require_admin))
 
 @app.get("/api/admin/system-stats")
 async def admin_system_stats(_admin: Dict[str, Any] = Depends(require_admin)):
-    total, used, free = await asyncio.to_thread(shutil.disk_usage, str(DOWNLOADS_DIR))
+    total, used, free = await asyncio.to_thread(shutil.disk_usage, str(dl.DOWNLOADS_DIR))
     db_file = DATA_DIR / "mediapull.db"
     db_size = db_file.stat().st_size if db_file.exists() else 0
     all_users = await asyncio.to_thread(list_users)
@@ -903,8 +936,8 @@ def _unique_arcname(name: str, used: set) -> str:
 
 def _build_zip(files: List[Path]) -> Path:
     """Write `files` into a fresh ZIP under .temp (media is already compressed, so STORED is used)."""
-    TEMP_DIR.mkdir(parents=True, exist_ok=True)
-    zip_path = TEMP_DIR / f"archive_{uuid.uuid4().hex[:12]}.zip"
+    dl.TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    zip_path = dl.TEMP_DIR / f"archive_{uuid.uuid4().hex[:12]}.zip"
     used: set = set()
     try:
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED, allowZip64=True) as zipf:
@@ -1098,6 +1131,95 @@ async def open_folder(request: Request, req: Optional[OpenFolderRequest] = None,
     sub = req.subfolder if req else None
     success = await asyncio.to_thread(downloader_manager.open_downloads_folder, sub, user_id=user["user_id"])
     return {"status": "opened" if success else "failed"}
+
+
+# ---------------------------------------------------------------------------
+# Local / desktop application settings
+# ---------------------------------------------------------------------------
+def _require_local_mode(request: Request) -> None:
+    if not local_mode_enabled():
+        raise HTTPException(status_code=403, detail="Настройки локального приложения доступны только в локальном режиме")
+    if not is_local_request(request):
+        raise HTTPException(status_code=403, detail="Действие доступно только с локального компьютера")
+
+
+def _open_directory_in_os(target: Path) -> bool:
+    import platform
+    import subprocess
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        sys_name = platform.system().lower()
+        if sys_name == "windows":
+            os.startfile(str(target.resolve()))
+            return True
+        if sys_name == "darwin":
+            subprocess.run(["open", str(target)], check=True)
+            return True
+        subprocess.run(["xdg-open", str(target)], check=True)
+        return True
+    except Exception:
+        return False
+
+
+async def _local_settings_payload() -> Dict[str, Any]:
+    cfg = load_local_config()
+    cfg["downloads_dir"] = str(dl.get_downloads_dir())
+    fm = platform_file_manager()
+    ver = await ytdlp_version()
+    return {
+        **cfg,
+        "ytdlp_version": ver,
+        "ffmpeg_available": bool(dl.FFMPEG_DIR or shutil.which("ffmpeg")),
+        "data_dir": str(DATA_DIR.resolve()),
+        "platform_os": fm["os"],
+        "file_manager_name": fm["name"],
+        "file_manager_button": fm["button"],
+        "file_manager_in_name": fm["in_name"],
+        "allowed_browsers": list(ALLOWED_COOKIE_BROWSERS),
+    }
+
+
+@app.get("/api/local/settings")
+async def get_local_settings(request: Request):
+    _require_local_mode(request)
+    return await _local_settings_payload()
+
+
+@app.post("/api/local/settings")
+async def update_local_settings(req: LocalSettingsUpdate, request: Request):
+    _require_local_mode(request)
+    updates = req.model_dump(exclude_none=True)
+    try:
+        cfg = save_local_config(updates)
+        if "downloads_dir" in updates:
+            await asyncio.to_thread(dl.set_downloads_dir, Path(cfg["downloads_dir"]))
+        if "max_concurrent_downloads" in updates:
+            downloader_manager.set_max_concurrent(cfg["max_concurrent_downloads"])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return await _local_settings_payload()
+
+
+@app.post("/api/local/pick-folder")
+async def local_pick_folder(request: Request):
+    _require_local_mode(request)
+    selected = await asyncio.to_thread(pick_folder_dialog, str(dl.get_downloads_dir()))
+    return {"selected": selected, "cancelled": selected is None}
+
+
+@app.post("/api/local/ytdlp-update")
+async def local_ytdlp_update(request: Request):
+    _require_local_mode(request)
+    updated, message = await update_ytdlp()
+    ver = await ytdlp_version()
+    return {"updated": updated, "message": message, "version": ver}
+
+
+@app.post("/api/local/open-data-dir")
+async def local_open_data_dir(request: Request):
+    _require_local_mode(request)
+    ok = await asyncio.to_thread(_open_directory_in_os, DATA_DIR)
+    return {"status": "opened" if ok else "failed"}
 
 
 # ---------------------------------------------------------------------------

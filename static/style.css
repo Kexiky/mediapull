@@ -5579,3 +5579,158 @@ body.auth-locked #authModal .btn-modal-cancel {
     align-items: flex-start;
   }
 }
+
+/* --------------------------------------------------------------------------
+   Local / Desktop Mode UI
+   -------------------------------------------------------------------------- */
+body.is-local-app .btn-yt-download,
+body.is-local-app .yt-ttl-badge {
+  display: none !important;
+}
+
+.local-folder-bar {
+  margin-top: 14px;
+  padding: 10px 14px;
+  border-radius: var(--md-sys-shape-corner-md, 12px);
+  background-color: var(--md-sys-color-surface-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.local-folder-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 260px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 0.85rem;
+}
+
+.local-folder-label {
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.local-folder-path {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--md-sys-color-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.local-folder-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-local-folder-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-local-folder-action:hover {
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  border-color: transparent;
+}
+
+.local-settings-dialog {
+  max-width: 600px;
+  width: 94%;
+}
+
+.local-settings-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.local-settings-folder-row .custom-input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 0.83rem;
+}
+
+.local-settings-grid {
+  display: grid;
+  grid-template-columns: 1.4fr 0.6fr;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.local-settings-hint {
+  margin-top: 6px;
+  font-size: 0.76rem;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.local-settings-checkbox-row {
+  margin-bottom: 16px;
+}
+
+.local-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  color: var(--md-sys-color-on-surface);
+  cursor: pointer;
+}
+
+.local-engine-status-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--md-sys-shape-corner-md, 12px);
+  background-color: var(--md-sys-color-surface-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.local-engine-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 0.83rem;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.local-engine-badge strong {
+  color: var(--md-sys-color-on-surface);
+  font-family: var(--font-mono);
+}
+
+.local-engine-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 600px) {
+  .local-settings-grid {
+    grid-template-columns: 1fr;
+  }
+}

@@ -41,7 +41,7 @@ def _fresh_state():
     downloader.downloader_manager.tasks.clear()
 
     for limiter in (main._login_ip_limiter, main._login_user_limiter, main._register_limiter,
-                    main._info_limiter, auth._new_guest_limiter):
+                    main._info_limiter, main._zip_limiter, auth._new_guest_limiter):
         limiter.reset()
     yield
 
@@ -74,6 +74,7 @@ def make_client():
 def no_dns(monkeypatch):
     """Skip real DNS lookups for example hosts used in API tests."""
     monkeypatch.setattr(main, "assert_public_host", lambda host: None)
+    monkeypatch.setattr(downloader, "assert_public_host", lambda host: None)
 
 
 @pytest.fixture

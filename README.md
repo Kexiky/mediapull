@@ -144,6 +144,36 @@ docker compose up -d --build
 
 ### Вариант 2. Локальный запуск
 
+#### Локальный однопользовательский режим (в браузере)
+Без авторизации, квот и автоудаления файлов, с выбором папки сохранения и cookies из браузера:
+```bash
+python run.py --local
+```
+
+#### Десктоп-окно (Windows / macOS)
+```bash
+pip install -r requirements-desktop.txt
+python desktop.py
+```
+
+#### Сборка портативного приложения (`.exe` / `.app` + `.dmg`)
+- **Windows (PowerShell):**
+  ```powershell
+  pip install -r requirements-desktop.txt
+  .\packaging\build_windows.ps1
+  ```
+  Готовый пакет: `dist\MediaPull\MediaPull.exe` и архив `dist\MediaPull-Windows-x64.zip`.
+- **macOS (bash):**
+  ```bash
+  pip3 install -r requirements-desktop.txt
+  chmod +x packaging/build_macos.sh
+  ./packaging/build_macos.sh
+  ```
+  Готовый пакет: `dist/MediaPull.app` и образ `dist/MediaPull-macOS-<arch>.dmg`.
+- **Автоматическая сборка под обе ОС:** GitHub Actions workflow `.github/workflows/build-desktop.yml` (запускается вручную или по тегу `v*`).
+
+> В собранном приложении пользовательские настройки, БД, кэш превью, логи и автообновляемый `yt-dlp` хранятся в `%LOCALAPPDATA%\MediaPull` (Windows) или `~/Library/Application Support/MediaPull` (macOS), а медиафайлы по умолчанию сохраняются в `~/Downloads/MediaPull` (папку можно изменить в интерфейсе).
+
 #### Запуск веб-сервера
 ```bash
 python run.py
