@@ -199,3 +199,33 @@ def test_pick_folder_uses_registered_hook():
         assert seen == ["/tmp/start"]
     finally:
         local_config.register_folder_picker(None)
+
+
+def test_desktop_js_api_toggle_fullscreen_and_macos_hook():
+    prev_local = os.environ.get("MEDIAPULL_LOCAL_MODE")
+    try:
+        import desktop
+    finally:
+        if prev_local is None:
+            os.environ.pop("MEDIAPULL_LOCAL_MODE", None)
+        else:
+            os.environ["MEDIAPULL_LOCAL_MODE"] = prev_local
+
+    api = desktop._DesktopJsApi()
+    assert api.toggle_fullscreen() is False
+
+    called = []
+
+    class DummyWindow:
+        uid = "nonexistent-uid"
+
+        def toggle_fullscreen(self):
+            called.append(True)
+
+    dummy = DummyWindow()
+    api.set_window(dummy)
+    assert api.toggle_fullscreen() is True
+    assert called == [True]
+
+    # Must not raise even when BrowserView has no matching window.
+    desktop._enable_macos_webview_fullscreen(dummy)

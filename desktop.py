@@ -90,7 +90,7 @@ def _run_smoke_test(base_url: str) -> int:
             if resp.status != 200:
                 print(json.dumps({"ok": False, "error": f"/api/health returned {resp.status}"}))
                 return 1
-        with urllib.request.urlopen(f"{base_url}/api/local/settings", timeout=30) as resp:
+        with urllib.request.urlopen(f"{base_url}/api/local/settings", timeout=75) as resp:
             if resp.status != 200:
                 print(json.dumps({"ok": False, "error": f"/api/local/settings returned {resp.status}"}))
                 return 1
@@ -111,6 +111,48 @@ def _run_smoke_test(base_url: str) -> int:
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
         return 1
+
+
+def _enable_macos_webview_fullscreen(window) -> None:
+    """Enable HTML5 Element Fullscreen inside pywebview's macOS WKWebView."""
+    if sys.platform != "darwin":
+        return
+    try:
+        from webview.platforms.cocoa import BrowserView
+
+        bv = BrowserView.instances.get(getattr(window, "uid", None))
+        if not bv or not getattr(bv, "webview", None):
+            return
+        prefs = bv.webview.configuration().preferences()
+        if hasattr(prefs, "setElementFullscreenEnabled_"):
+            prefs.setElementFullscreenEnabled_(True)
+        try:
+            prefs.setValue_forKey_(True, "fullScreenEnabled")
+        except Exception:
+            pass
+    except Exception as e:
+        logging.getLogger("mediapull.desktop").warning("Could not enable WKWebView fullscreen: %s", e)
+
+
+class _DesktopJsApi:
+    """Minimal JS bridge exposed as window.pywebview.api inside the desktop window."""
+
+    def __init__(self) -> None:
+        self._window = None
+
+    def set_window(self, window) -> None:
+        self._window = window
+
+    def toggle_fullscreen(self) -> bool:
+        win = self._window
+        if win is None:
+            return False
+        try:
+            win.toggle_fullscreen()
+            return True
+        except Exception as e:
+            logging.getLogger("mediapull.desktop").warning("toggle_fullscreen failed: %s", e)
+            return False
 
 
 def _make_webview_folder_picker(webview_mod, window):
@@ -189,6 +231,7 @@ def main() -> int:
         try:
             import webview
 
+            js_api = _DesktopJsApi()
             window = webview.create_window(
                 "MediaPull",
                 base_url,
@@ -196,7 +239,11 @@ def main() -> int:
                 height=840,
                 min_size=(900, 620),
                 background_color="#0b0d12",
+                js_api=js_api,
             )
+            js_api.set_window(window)
+            window.events.before_show += lambda: _enable_macos_webview_fullscreen(window)
+            window.events.shown += lambda: _enable_macos_webview_fullscreen(window)
             register_folder_picker(_make_webview_folder_picker(webview, window))
 
             gui_backend = "edgechromium" if sys.platform == "win32" else None

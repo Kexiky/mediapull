@@ -481,3 +481,70 @@ def test_cancel_removes_empty_playlist_folder(no_dns):
         assert not pl_dir.exists()
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Retry failed / cancelled downloads
+# ---------------------------------------------------------------------------
+def test_retry_failed_task_requeues_with_same_params(client, no_dns, monkeypatch):
+    captured = []
+
+    async def fake_execute(self, state, **kwargs):
+        captured.append((state.id, state.url, state.playlist_title, kwargs.get("sequential_key"), kwargs.get("quality"), kwargs.get("playlist_index")))
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(downloader.DownloaderManager, "_execute_download", fake_execute)
+    client.get("/api/auth/me")
+
+    r_batch = client.post(
+        "/api/download-batch",
+        json={
+            "items": [{"url": "https://example.com/v1", "title": "Video 1", "index": 3}],
+            "mode": "video",
+            "quality": "720",
+            "playlist_title": "Retry Playlist",
+        },
+    )
+    assert r_batch.status_code == 200, r_batch.text
+    old_tid = r_batch.json()["task_ids"][0]
+    old_state = downloader.downloader_manager.tasks[old_tid]
+    old_state.status = "error"
+    assert old_state.to_dict()["can_retry"] is True
+
+    r_retry = client.post(f"/api/retry/{old_tid}")
+    assert r_retry.status_code == 200, r_retry.text
+    data = r_retry.json()
+    new_tid = data["task_id"]
+    assert new_tid != old_tid
+    assert data["old_task_id"] == old_tid
+    assert old_tid not in downloader.downloader_manager.tasks
+    assert new_tid in downloader.downloader_manager.tasks
+
+    new_state = downloader.downloader_manager.tasks[new_tid]
+    assert new_state.url == old_state.url
+    assert new_state.playlist_title == "Retry Playlist"
+    assert new_state.retry_params == old_state.retry_params
+    assert new_state.to_dict()["can_retry"] is False
+    assert len(captured) == 2
+    assert captured[1][1:] == captured[0][1:]
+
+
+def test_retry_rejects_active_or_completed_and_enforces_ownership(client, make_client, no_dns, stub_downloads):
+    client.get("/api/auth/me")
+    tid = client.post("/api/download", json={"url": "https://example.com/v1"}).json()["task_id"]
+
+    # Active/queued task cannot be retried
+    assert client.post(f"/api/retry/{tid}").status_code == 400
+
+    # Completed task cannot be retried
+    downloader.downloader_manager.tasks[tid].status = "completed"
+    assert client.post(f"/api/retry/{tid}").status_code == 400
+
+    # Another user cannot retry someone else's failed task (404 avoids task id probing)
+    downloader.downloader_manager.tasks[tid].status = "error"
+    other = make_client()
+    other.get("/api/auth/me")
+    assert other.post(f"/api/retry/{tid}").status_code == 404
+
+    # Unknown task returns 404
+    assert client.post("/api/retry/doesnotexist").status_code == 404

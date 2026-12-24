@@ -2360,6 +2360,41 @@ select:focus-visible {
   height: 14px;
 }
 
+.master-progress-actions,
+.inline-prog-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-retry-inline,
+.btn-retry-master {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-full);
+  background-color: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: opacity var(--transition-fast);
+}
+
+.btn-retry-inline:hover,
+.btn-retry-master:hover {
+  opacity: 0.88;
+}
+
+.btn-retry-inline svg,
+.btn-retry-master svg {
+  width: 14px;
+  height: 14px;
+}
+
 /* M3 Linear Progress Track */
 .inline-prog-bar-track,
 .master-progress-bar-track {
@@ -2906,6 +2941,12 @@ select:focus-visible {
 .btn-pl-action.cancel {
   background-color: var(--md-sys-color-error-container);
   color: var(--md-sys-color-on-error-container);
+  border-color: transparent;
+}
+
+.btn-pl-action.retry {
+  background-color: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   border-color: transparent;
 }
 
@@ -4102,6 +4143,38 @@ select:focus-visible {
   height: 20px;
 }
 
+.modal-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.btn-modal-fullscreen {
+  width: 38px;
+  height: 38px;
+  border: none;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.btn-modal-fullscreen:hover {
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent);
+  color: var(--md-sys-color-on-surface);
+}
+
+.btn-modal-fullscreen svg {
+  width: 18px;
+  height: 18px;
+}
+
 .drawer-body {
   flex: 1;
   overflow-y: auto;
@@ -4354,6 +4427,11 @@ select:focus-visible {
 .btn-drawer-action.logs:hover {
   background-color: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
+}
+
+.btn-drawer-action.retry:hover {
+  background-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
 }
 
 .btn-drawer-action.cancel:hover,
@@ -4630,6 +4708,38 @@ select:focus-visible {
   width: 100%;
   max-height: 70vh;
   display: block;
+}
+
+#modalVideoPlayer:fullscreen,
+#modalVideoPlayer:-webkit-full-screen {
+  max-height: none;
+  width: 100%;
+  height: 100%;
+  background: #000000;
+  object-fit: contain;
+}
+
+#playerModal.is-expanded-fullscreen {
+  padding: 0;
+}
+
+#playerModal.is-expanded-fullscreen .modal-dialog {
+  width: 100vw;
+  height: 100vh;
+  max-height: 100vh;
+  border-radius: 0;
+  border: none;
+}
+
+#playerModal.is-expanded-fullscreen .modal-player-body {
+  flex: 1;
+  min-height: 0;
+}
+
+#playerModal.is-expanded-fullscreen .modal-player-body video {
+  max-height: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 
 .modal-player-body audio {

@@ -94,7 +94,7 @@ async def ytdlp_version() -> str:
         cmd = get_ytdlp_cmd() + ["--version"]
     except Exception:
         return "unknown"
-    code, out = await _run(cmd, timeout=30)
+    code, out = await _run(cmd, timeout=60)
     return out.splitlines()[-1].strip() if code == 0 and out else "unknown"
 
 

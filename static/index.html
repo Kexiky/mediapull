@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600;8..144,700&family=Roboto:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400..600,0..1,0" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=20261224_sticky_cancel">
+  <link rel="stylesheet" href="style.css?v=20261224_fs_retry">
   <script>
     (function() {
       try {
@@ -345,10 +345,16 @@
                 <span class="master-percent-label">Общий прогресс:</span>
                 <span id="masterProgressPercent" class="master-percent-text">0%</span>
               </div>
-              <button type="button" class="btn-cancel-master" id="btnCancelMasterPlaylist" onclick="cancelActivePlaylistTasks()">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-                <span>Отменить все</span>
-              </button>
+              <div class="master-progress-actions">
+                <button type="button" class="btn-retry-master" id="btnRetryFailedPlaylist" onclick="retryFailedPlaylistTasks()" style="display: none;">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+                  <span id="btnRetryFailedPlaylistText">Повторить ошибки</span>
+                </button>
+                <button type="button" class="btn-cancel-master" id="btnCancelMasterPlaylist" onclick="cancelActivePlaylistTasks()">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                  <span>Отменить все</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -730,10 +736,16 @@
                   </span>
                   <span class="inline-prog-format-tag" id="singleProgFormatTag">1080p MP4</span>
                 </div>
-                <button type="button" class="btn-cancel-inline" id="btnSingleCancel" onclick="cancelCurrentSingleTask()">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-                  <span>Отменить</span>
-                </button>
+                <div class="inline-prog-actions">
+                  <button type="button" class="btn-retry-inline" id="btnSingleRetry" onclick="retryCurrentSingleTask()" style="display: none;">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+                    <span>Повторить</span>
+                  </button>
+                  <button type="button" class="btn-cancel-inline" id="btnSingleCancel" onclick="cancelCurrentSingleTask()">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                    <span>Отменить</span>
+                  </button>
+                </div>
               </div>
 
               <div class="inline-prog-bar-track">
@@ -953,12 +965,17 @@
             <span class="modal-badge-playlist" id="modalPlaylistBadge" style="display: none;"></span>
             <span class="modal-badge-subs" id="modalSubsBadge" style="display: none;">CC Субтитры доступны</span>
           </div>
-          <button type="button" class="btn-modal-close" onclick="closePlayerModal()">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-          </button>
+          <div class="modal-header-actions">
+            <button type="button" class="btn-modal-fullscreen" id="btnPlayerFullscreen" onclick="togglePlayerFullscreen()" title="На весь экран (F)" style="display: none;">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+            </button>
+            <button type="button" class="btn-modal-close" onclick="closePlayerModal()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+            </button>
+          </div>
         </div>
         <div class="modal-player-body">
-          <video id="modalVideoPlayer" controls playsinline crossorigin="anonymous" style="display: none;"></video>
+          <video id="modalVideoPlayer" controls playsinline crossorigin="anonymous" ondblclick="togglePlayerFullscreen()" style="display: none;"></video>
           <audio id="modalAudioPlayer" controls style="display: none;"></audio>
         </div>
         <div class="modal-playlist-nav" id="modalPlaylistNav" style="display: none;">
@@ -1546,6 +1563,6 @@
 
   </div>
 
-  <script src="app.js?v=20261224_sticky_cancel"></script>
+  <script src="app.js?v=20261224_fs_retry"></script>
 </body>
 </html>

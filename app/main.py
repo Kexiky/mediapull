@@ -837,6 +837,35 @@ async def cancel_task(task_id: str, user: Dict[str, Any] = Depends(require_acces
     return {"status": "cancelled"}
 
 
+@app.post("/api/retry/{task_id}")
+async def retry_task(task_id: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    get_owned_task(task_id, user)
+    if not user.get("is_admin"):
+        ip = client_ip(request)
+        if not _download_ip_limiter.hit(ip):
+            raise too_many_requests(_download_ip_limiter, ip, "Слишком много загрузок с вашего адреса. Подождите немного.")
+    new_task_id = secrets.token_hex(8)
+    try:
+        state = await downloader_manager.retry_task(
+            task_id,
+            new_task_id,
+            user_id=user["user_id"],
+            role=user["role"],
+        )
+    except DownloadLimitError as e:
+        raise HTTPException(status_code=429, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return json_response(request, user, {
+        "task_id": new_task_id,
+        "old_task_id": task_id,
+        "status": state.status,
+        "task": state.to_dict(),
+    })
+
+
 # ---------------------------------------------------------------------------
 # Library: history, thumbnails, files
 # ---------------------------------------------------------------------------

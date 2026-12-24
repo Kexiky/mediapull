@@ -34,7 +34,12 @@ if [[ ! -d "$APP_PATH" ]]; then
   exit 1
 fi
 
-echo "[4/5] Ad-hoc signing MediaPull.app..."
+echo "[4/5] Copying staged binaries & ad-hoc signing MediaPull.app..."
+mkdir -p "$APP_PATH/Contents/Frameworks/bin"
+cp -p "$ROOT/packaging/bin/darwin/yt-dlp" "$APP_PATH/Contents/Frameworks/bin/yt-dlp"
+cp -p "$ROOT/packaging/bin/darwin/ffmpeg" "$APP_PATH/Contents/Frameworks/bin/ffmpeg"
+cp -p "$ROOT/packaging/bin/darwin/ffprobe" "$APP_PATH/Contents/Frameworks/bin/ffprobe"
+chmod 755 "$APP_PATH/Contents/Frameworks/bin/yt-dlp" "$APP_PATH/Contents/Frameworks/bin/ffmpeg" "$APP_PATH/Contents/Frameworks/bin/ffprobe"
 codesign --force --deep --sign - "$APP_PATH"
 
 echo "[5/5] Running smoke test..."

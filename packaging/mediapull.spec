@@ -22,7 +22,9 @@ except Exception:
     pass
 
 binaries = []
-if BIN_DIR.is_dir():
+# On macOS, build_macos.sh copies staged binaries directly into Contents/Frameworks/bin/
+# so PyInstaller cannot reclassify and lipo-thin universal2 yt-dlp_macos.
+if sys.platform != "darwin" and BIN_DIR.is_dir():
     for entry in sorted(BIN_DIR.iterdir()):
         if entry.is_file() and not entry.name.endswith(".tmp"):
             binaries.append((str(entry), "bin"))
@@ -133,8 +135,8 @@ else:
             info_plist={
                 "CFBundleDisplayName": "MediaPull",
                 "CFBundleName": "MediaPull",
-                "CFBundleShortVersionString": "1.0.1",
-                "CFBundleVersion": "1.0.1",
+                "CFBundleShortVersionString": "1.0.2",
+                "CFBundleVersion": "1.0.2",
                 "NSHighResolutionCapable": True,
                 "LSMinimumSystemVersion": "12.0",
             },

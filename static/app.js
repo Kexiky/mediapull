@@ -1462,6 +1462,15 @@ function renderPlaylistItemsList() {
             </a>
           </div>
         `;
+      } else if (isError || taskInfo.status === "cancelled") {
+        actionsHtml = `
+          <div class="pl-prog-actions" id="plRowActions-${idx}">
+            ${isError ? `<span class="pl-error-icon" title="${escapeHtml(taskInfo.error || 'Ошибка')}">${mdIcon("warning", "sm")}</span>` : ''}
+            <button type="button" class="btn-pl-action retry" title="Повторить загрузку" onclick="event.stopPropagation(); retryTask(${jsArg(taskInfo.taskId)})">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+            </button>
+          </div>
+        `;
       }
     }
 
@@ -1603,9 +1612,13 @@ function updatePlaylistItemProgress(idx, task) {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
       </a>
     `;
-  } else if (isError) {
+  } else if (isError || task.status === "cancelled") {
+    const tid = task.taskId || task.id;
     actionsContainer.innerHTML = `
-      <span class="pl-error-icon" title="${escapeHtml(task.error || 'Ошибка')}">${mdIcon("warning", "sm")}</span>
+      ${isError ? `<span class="pl-error-icon" title="${escapeHtml(task.error || 'Ошибка')}">${mdIcon("warning", "sm")}</span>` : ''}
+      <button type="button" class="btn-pl-action retry" title="Повторить загрузку" onclick="event.stopPropagation(); retryTask(${jsArg(tid)})">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+      </button>
     `;
   }
 }
@@ -1626,6 +1639,7 @@ function updateMasterPlaylistProgress() {
   let runningCount = 0;
   let queuedCount = 0;
   let errorCount = 0;
+  let failedOnlyCount = 0;
   let sumProgress = 0;
   let activeSpeeds = [];
 
@@ -1641,6 +1655,7 @@ function updateMasterPlaylistProgress() {
       queuedCount++;
     } else if (["error", "cancelled"].includes(t.status)) {
       errorCount++;
+      if (t.status === "error") failedOnlyCount++;
     }
   });
   const activeCount = runningCount + queuedCount;
@@ -1652,6 +1667,15 @@ function updateMasterPlaylistProgress() {
   const speedEl = document.getElementById("masterProgressSpeed");
   const titleEl = document.getElementById("masterProgressTitle");
   const cancelBtn = document.getElementById("btnCancelMasterPlaylist");
+  const retryFailedBtn = document.getElementById("btnRetryFailedPlaylist");
+  const retryFailedText = document.getElementById("btnRetryFailedPlaylistText");
+
+  if (retryFailedBtn) {
+    retryFailedBtn.style.display = failedOnlyCount > 0 ? "inline-flex" : "none";
+  }
+  if (retryFailedText && failedOnlyCount > 0) {
+    retryFailedText.innerText = `Повторить ошибки (${failedOnlyCount})`;
+  }
 
   if (fillEl) fillEl.style.width = `${avgPct.toFixed(1)}%`;
   if (pctEl) pctEl.innerText = `${avgPct.toFixed(1)}%`;
@@ -2380,23 +2404,30 @@ function updateSingleInlineProgress(task) {
 
   const statusPill = document.getElementById("singleProgStatusPill");
   if (statusPill) {
-    if (task.status === "downloading") {
+    if (task.status === "queued") {
+      statusPill.innerHTML = `<span class="pulse-dot-cyan"></span><span id="singleProgStatusText">В очереди...</span>`;
+    } else if (task.status === "downloading") {
       statusPill.innerHTML = `<span class="pulse-dot-cyan"></span><span id="singleProgStatusText">Скачивание (${pct.toFixed(1)}%)</span>`;
     } else if (task.status === "converting") {
       statusPill.innerHTML = `<span class="pulse-dot-cyan"></span><span id="singleProgStatusText">Сведение потоков FFmpeg...</span>`;
     } else if (task.status === "completed") {
       statusPill.innerHTML = `<span style="color: var(--md-sys-color-success); font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">${mdIcon("check_circle", "sm")}<span>Скачивание завершено!</span></span>`;
     } else if (task.status === "error") {
-      statusPill.innerHTML = `<span style="color: var(--md-sys-color-error); font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">${mdIcon("warning", "sm")}<span>Ошибка скачивания</span></span>`;
+      const errTitle = escapeHtml(task.error || "Ошибка скачивания");
+      statusPill.innerHTML = `<span title="${errTitle}" style="color: var(--md-sys-color-error); font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">${mdIcon("warning", "sm")}<span>Ошибка скачивания</span></span>`;
     } else if (task.status === "cancelled") {
       statusPill.innerHTML = `<span style="color: var(--md-sys-color-on-surface-variant); display: inline-flex; align-items: center; gap: 5px;">${mdIcon("cancel", "sm")}<span>Отменено</span></span>`;
     }
   }
 
-  if (task.status === "completed" && task.filename) {
-    const cancelBtn = document.getElementById("btnSingleCancel");
-    if (cancelBtn) cancelBtn.style.display = "none";
+  const cancelBtn = document.getElementById("btnSingleCancel");
+  const retryBtn = document.getElementById("btnSingleRetry");
+  const isActive = ["queued", "downloading", "converting"].includes(task.status);
+  const canRetry = ["error", "cancelled"].includes(task.status) && task.can_retry !== false;
+  if (cancelBtn) cancelBtn.style.display = isActive ? "inline-flex" : "none";
+  if (retryBtn) retryBtn.style.display = canRetry ? "inline-flex" : "none";
 
+  if (task.status === "completed" && task.filename) {
     const completedActions = document.getElementById("singleProgCompletedActions");
     if (completedActions) {
       completedActions.style.display = "block";
@@ -2432,8 +2463,8 @@ function updateSingleInlineProgress(task) {
       }
     }
   } else if (task.status === "error" || task.status === "cancelled") {
-    const cancelBtn = document.getElementById("btnSingleCancel");
-    if (cancelBtn) cancelBtn.style.display = "none";
+    const completedActions = document.getElementById("singleProgCompletedActions");
+    if (completedActions) completedActions.style.display = "none";
   }
 }
 
@@ -2622,7 +2653,13 @@ function renderOrUpdateTaskCard(task) {
       </button>
     `;
   } else if (task.status === "error") {
+    const retryBtnHtml = task.can_retry !== false ? `
+      <button type="button" class="btn-drawer-action retry" onclick="retryTask(${jsArg(task.id)})" title="Повторить загрузку">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+      </button>
+    ` : "";
     actionsHtml = `
+      ${retryBtnHtml}
       <button type="button" class="btn-drawer-action logs" onclick="openTaskLogsModal(${jsArg(task.id)})" title="Посмотреть текст ошибки">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
       </button>
@@ -2631,7 +2668,13 @@ function renderOrUpdateTaskCard(task) {
       </button>
     `;
   } else {
+    const retryBtnHtml = (task.status === "cancelled" && task.can_retry !== false) ? `
+      <button type="button" class="btn-drawer-action retry" onclick="retryTask(${jsArg(task.id)})" title="Повторить загрузку">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+      </button>
+    ` : "";
     actionsHtml = `
+      ${retryBtnHtml}
       <button type="button" class="btn-drawer-action remove" onclick="removeTaskCard(${jsArg(task.id)})" title="Убрать из списка">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
       </button>
@@ -2746,6 +2789,102 @@ async function cancelTask(taskId) {
     }
   } catch (err) {
     showToast("Ошибка при отмене: " + err.message, "error");
+  }
+}
+
+// Retry Failed or Cancelled Task by ID
+async function retryTask(taskId, { silent = false } = {}) {
+  try {
+    const res = await fetch(`/api/retry/${encodeURIComponent(taskId)}`, { method: "POST" });
+    if (!res.ok) {
+      let detail = "Не удалось повторить загрузку";
+      try {
+        const err = await res.json();
+        if (err && err.detail) detail = err.detail;
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    const data = await res.json();
+    const oldId = data.old_task_id || taskId;
+    const newId = data.task_id;
+
+    const oldRow = document.getElementById(`taskCard-${oldId}`);
+    if (oldRow) oldRow.remove();
+    activeTasksMap.delete(oldId);
+    terminalNotifiedTasks.delete(oldId);
+
+    if (playlistTaskToIdxMap.has(oldId)) {
+      const idx = playlistTaskToIdxMap.get(oldId);
+      playlistTaskToIdxMap.delete(oldId);
+      playlistTaskToIdxMap.set(newId, idx);
+      const prev = playlistIdxToTaskMap.get(idx) || {};
+      playlistIdxToTaskMap.set(idx, {
+        ...prev,
+        taskId: newId,
+        status: "queued",
+        progress: 0,
+        speed: "--",
+        eta: "--",
+        error: null,
+        filename: null
+      });
+    }
+
+    if (currentSingleTaskId === oldId) {
+      currentSingleTaskId = newId;
+      const cancelBtn = document.getElementById("btnSingleCancel");
+      const retryBtn = document.getElementById("btnSingleRetry");
+      const completedActions = document.getElementById("singleProgCompletedActions");
+      if (cancelBtn) cancelBtn.style.display = "inline-flex";
+      if (retryBtn) retryBtn.style.display = "none";
+      if (completedActions) completedActions.style.display = "none";
+    }
+
+    if (currentPhotoTaskId === oldId) {
+      currentPhotoTaskId = newId;
+    }
+
+    if (data.task) {
+      handleTaskUpdate(data.task);
+    }
+    updateQueueBadge();
+    if (!silent) {
+      showToast("Задача добавлена в очередь повторно", "success");
+    }
+    return true;
+  } catch (err) {
+    if (!silent) {
+      showToast(err.message || "Ошибка повторной загрузки", "error");
+    }
+    return false;
+  }
+}
+
+function retryCurrentSingleTask() {
+  if (currentSingleTaskId) {
+    retryTask(currentSingleTaskId);
+  }
+}
+
+async function retryFailedPlaylistTasks() {
+  const failedEntries = [];
+  playlistIdxToTaskMap.forEach((t, idx) => {
+    if (t.status === "error" && t.taskId) {
+      failedEntries.push({ idx, taskId: t.taskId });
+    }
+  });
+  if (failedEntries.length === 0) return;
+  failedEntries.sort((a, b) => a.idx - b.idx);
+
+  let okCount = 0;
+  for (const item of failedEntries) {
+    const ok = await retryTask(item.taskId, { silent: true });
+    if (ok) okCount++;
+  }
+  if (okCount > 0) {
+    showToast(`Повторно добавлено в очередь: ${okCount} из ${failedEntries.length}`, "success");
+  } else {
+    showToast("Не удалось повторить задачи с ошибкой", "error");
   }
 }
 
@@ -3819,6 +3958,74 @@ async function deleteHistoryFile(encodedFilename) {
   }
 }
 
+let playerExpandedByPywebview = false;
+
+async function togglePlayerFullscreen() {
+  const modal = document.getElementById("playerModal");
+  const videoPlayer = document.getElementById("modalVideoPlayer");
+  if (!modal || !videoPlayer || videoPlayer.style.display === "none") return;
+
+  const nativeFsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if (nativeFsEl) {
+    try {
+      if (document.exitFullscreen) await document.exitFullscreen();
+      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    } catch (_) {}
+    return;
+  }
+
+  if (modal.classList.contains("is-expanded-fullscreen")) {
+    exitPlayerFullscreen();
+    return;
+  }
+
+  try {
+    if (videoPlayer.requestFullscreen) {
+      await videoPlayer.requestFullscreen();
+      return;
+    }
+    if (videoPlayer.webkitRequestFullscreen) {
+      videoPlayer.webkitRequestFullscreen();
+      return;
+    }
+    if (videoPlayer.webkitEnterFullscreen) {
+      videoPlayer.webkitEnterFullscreen();
+      return;
+    }
+  } catch (_) {}
+
+  // Fallback: expand video modal to fill the entire app window (and toggle desktop fullscreen if available).
+  modal.classList.add("is-expanded-fullscreen");
+  try {
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.toggle_fullscreen === "function") {
+      await window.pywebview.api.toggle_fullscreen();
+      playerExpandedByPywebview = true;
+    }
+  } catch (_) {}
+}
+
+function exitPlayerFullscreen() {
+  const modal = document.getElementById("playerModal");
+  const nativeFsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if (nativeFsEl) {
+    try {
+      if (document.exitFullscreen) document.exitFullscreen();
+      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    } catch (_) {}
+  }
+  if (modal && modal.classList.contains("is-expanded-fullscreen")) {
+    modal.classList.remove("is-expanded-fullscreen");
+  }
+  if (playerExpandedByPywebview) {
+    playerExpandedByPywebview = false;
+    try {
+      if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.toggle_fullscreen === "function") {
+        window.pywebview.api.toggle_fullscreen();
+      }
+    } catch (_) {}
+  }
+}
+
 // Media Player Modal with Subtitles & Playlist Queue Support
 async function openPlayerModal(encodedFilename, startTime = null) {
   const filename = decodeURIComponent(encodedFilename);
@@ -3827,6 +4034,9 @@ async function openPlayerModal(encodedFilename, startTime = null) {
   const videoPlayer = document.getElementById("modalVideoPlayer");
   const audioPlayer = document.getElementById("modalAudioPlayer");
   const subsBadge = document.getElementById("modalSubsBadge");
+  const fsBtn = document.getElementById("btnPlayerFullscreen");
+
+  if (modal) modal.classList.remove("is-expanded-fullscreen");
 
   const foundFile = allHistoryFiles.find(f => f.filename === filename);
   modalTitle.innerText = (foundFile && foundFile.title) ? foundFile.title : filename;
@@ -3868,6 +4078,7 @@ async function openPlayerModal(encodedFilename, startTime = null) {
   const isAudio = ["mp3", "m4a", "wav", "flac", "opus", "aac", "ogg"].includes(ext);
 
   if (isAudio) {
+    if (fsBtn) fsBtn.style.display = "none";
     videoPlayer.style.display = "none";
     videoPlayer.pause();
     videoPlayer.src = "";
@@ -3883,6 +4094,7 @@ async function openPlayerModal(encodedFilename, startTime = null) {
     };
     audioPlayer.play();
   } else {
+    if (fsBtn) fsBtn.style.display = "inline-flex";
     audioPlayer.style.display = "none";
     audioPlayer.pause();
     audioPlayer.src = "";
@@ -3943,6 +4155,7 @@ function closePlayerModal(event) {
   if (event && event.target && event.target.id !== "playerModal" && !event.target.closest(".btn-modal-close")) {
     return;
   }
+  exitPlayerFullscreen();
   const modal = document.getElementById("playerModal");
   const videoPlayer = document.getElementById("modalVideoPlayer");
   const audioPlayer = document.getElementById("modalAudioPlayer");
@@ -4102,7 +4315,17 @@ document.addEventListener("keydown", (e) => {
   // Handle Video/Audio Player Modal
   if (playerModal && playerModal.style.display === "flex") {
     if (e.key === "Escape") {
-      closePlayerModal();
+      if (playerModal.classList.contains("is-expanded-fullscreen")) {
+        exitPlayerFullscreen();
+      } else {
+        closePlayerModal();
+      }
+    } else if ((e.key === "f" || e.key === "F" || e.key === "а" || e.key === "А") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const videoPlayer = document.getElementById("modalVideoPlayer");
+      if (videoPlayer && videoPlayer.style.display !== "none") {
+        e.preventDefault();
+        togglePlayerFullscreen();
+      }
     } else if (e.key === "ArrowLeft" || e.key === "[") {
       if (!e.altKey && !e.metaKey) {
         e.preventDefault();

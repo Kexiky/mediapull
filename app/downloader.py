@@ -1298,6 +1298,7 @@ class TaskState:
         self.target_dir: Optional[Path] = None
         self.created_files: set = set()
         self.pre_existing_files: Optional[set] = None
+        self.retry_params: Optional[Dict[str, Any]] = None
         self.process: Optional[asyncio.subprocess.Process] = None
         self.async_task: Optional[asyncio.Task] = None
 
@@ -1331,6 +1332,7 @@ class TaskState:
             "logs": list(self.logs)[-20:],  # last 20 log lines
             "created_at": self.created_at,
             "user_id": self.user_id,
+            "can_retry": bool(self.retry_params and self.status in ("error", "cancelled")),
         }
 
 
@@ -1820,6 +1822,28 @@ class DownloaderManager:
             format_tag = f"{opts['audio_quality']}kbps {opts['audio_format'].upper()}"
 
         state = TaskState(task_id, url, title, format_tag=format_tag, playlist_title=playlist_title, user_id=user_id, role=role)
+        state.retry_params = {
+            "url": url,
+            "title": title,
+            "mode": mode,
+            "quality": opts["quality"],
+            "video_format": opts["video_format"],
+            "audio_format": opts["audio_format"],
+            "audio_quality": opts["audio_quality"],
+            "trim_start": opts["trim_start"],
+            "trim_end": opts["trim_end"],
+            "download_subtitles": download_subtitles,
+            "subtitles_lang": opts["subtitles_lang"],
+            "embed_subtitles": embed_subtitles,
+            "embed_thumbnail": embed_thumbnail,
+            "split_chapters": split_chapters,
+            "playlist_title": playlist_title,
+            "playlist_index": playlist_index,
+            "playlist_thumbnail": playlist_thumbnail,
+            "is_photo": is_photo,
+            "photo_url": photo_url,
+            "sequential_key": sequential_key,
+        }
         self.tasks[task_id] = state
 
         # Run background async download task
@@ -2501,6 +2525,24 @@ class DownloaderManager:
             await asyncio.to_thread(self._index_file, Path(state.filepath), user_root, state.user_id, state.filename)
 
         state.logs.append(f"Загрузка успешно завершена: {state.filename}")
+
+    async def retry_task(self, task_id: str, new_task_id: str, user_id: str, role: str) -> TaskState:
+        """Re-enqueue a failed or cancelled task using its original validated parameters."""
+        old = self.tasks.get(task_id)
+        if not old:
+            raise KeyError("Задача не найдена")
+        if old.status not in ("error", "cancelled"):
+            raise ValueError("Повторить можно только отменённую задачу или задачу с ошибкой")
+        if not old.retry_params:
+            raise ValueError("Параметры задачи недоступны для повторной загрузки")
+        new_state = await self.start_download(
+            task_id=new_task_id,
+            user_id=user_id,
+            role=role,
+            **old.retry_params,
+        )
+        self.tasks.pop(task_id, None)
+        return new_state
 
     def cancel_task(self, task_id: str) -> bool:
         """Cancel a task. Returns False only when the task does not exist."""
