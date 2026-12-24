@@ -1623,7 +1623,8 @@ function updateMasterPlaylistProgress() {
   masterBanner.style.display = "block";
 
   let completedCount = 0;
-  let activeCount = 0;
+  let runningCount = 0;
+  let queuedCount = 0;
   let errorCount = 0;
   let sumProgress = 0;
   let activeSpeeds = [];
@@ -1631,15 +1632,18 @@ function updateMasterPlaylistProgress() {
   playlistIdxToTaskMap.forEach((t) => {
     sumProgress += Math.min(100, Math.max(0, t.progress || 0));
     if (t.status === "completed") completedCount++;
-    else if (["downloading", "converting", "queued"].includes(t.status)) {
-      activeCount++;
-      if (t.speed && !t.speed.includes("NA") && !t.speed.includes("--")) {
+    else if (["downloading", "converting"].includes(t.status)) {
+      runningCount++;
+      if (t.status === "downloading" && t.speed && !t.speed.includes("NA") && !t.speed.includes("--") && t.speed !== "0 B/s") {
         activeSpeeds.push(t.speed);
       }
+    } else if (t.status === "queued") {
+      queuedCount++;
     } else if (["error", "cancelled"].includes(t.status)) {
       errorCount++;
     }
   });
+  const activeCount = runningCount + queuedCount;
 
   const avgPct = total > 0 ? (sumProgress / total) : 0;
   const fillEl = document.getElementById("masterProgressBarFill");
@@ -1668,7 +1672,15 @@ function updateMasterPlaylistProgress() {
     if (titleEl) titleEl.innerText = `Завершено с ошибками (${errorCount} сбоев)`;
     if (cancelBtn) cancelBtn.style.display = "none";
   } else {
-    if (titleEl) titleEl.innerText = `Загрузка плейлиста (${activeCount} в процессе)...`;
+    if (titleEl) {
+      if (runningCount > 0 && queuedCount > 0) {
+        titleEl.innerText = `Загрузка плейлиста (${runningCount} качается, ${queuedCount} в очереди)...`;
+      } else if (runningCount > 0) {
+        titleEl.innerText = `Загрузка плейлиста (${runningCount} в процессе)...`;
+      } else {
+        titleEl.innerText = `В очереди плейлиста: ${queuedCount}...`;
+      }
+    }
     if (cancelBtn) cancelBtn.style.display = "inline-flex";
   }
 }
@@ -1729,7 +1741,8 @@ async function startBatchDownload() {
 
   const items = [];
   const selectedIndicesInOrder = [];
-  selectedPlaylistIndices.forEach(idx => {
+  const sortedIndices = Array.from(selectedPlaylistIndices).sort((a, b) => a - b);
+  sortedIndices.forEach(idx => {
     const item = currentPlaylistData.entries[idx];
     if (item) {
       items.push({
@@ -1786,7 +1799,7 @@ async function startBatchDownload() {
         playlistTaskToIdxMap.set(tid, idx);
         playlistIdxToTaskMap.set(idx, {
           taskId: tid,
-          status: "downloading",
+          status: "queued",
           progress: 0,
           speed: "--",
           eta: "--",
@@ -2220,7 +2233,7 @@ function handleTaskUpdate(task) {
   }
 
   // Terminal status notification (toast once per task)
-  if (["completed", "error"].includes(task.status) && !terminalNotifiedTasks.has(task.id)) {
+  if (["completed", "error", "cancelled"].includes(task.status) && !terminalNotifiedTasks.has(task.id)) {
     terminalNotifiedTasks.add(task.id);
     if (terminalNotifiedTasks.size > 500) terminalNotifiedTasks.delete(terminalNotifiedTasks.values().next().value);
     if (task.status === "completed") {
@@ -2228,6 +2241,8 @@ function handleTaskUpdate(task) {
       scheduleHistoryReload();
     } else if (task.status === "error") {
       showToast(`Ошибка: ${task.error || 'Сбой скачивания'}`, "error");
+    } else if (task.status === "cancelled") {
+      scheduleHistoryReload();
     }
   }
 }

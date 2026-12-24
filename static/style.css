@@ -490,6 +490,7 @@
 html {
   font-size: 16px;
   scroll-behavior: smooth;
+  scroll-padding-top: 96px;
   color-scheme: dark;
 }
 
@@ -504,7 +505,7 @@ body {
   min-height: 100vh;
   line-height: 1.5;
   letter-spacing: 0.01em;
-  overflow-x: hidden;
+  overflow-x: clip;
   position: relative;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -648,7 +649,8 @@ select:focus-visible {
    9. M3 Top App Bar (Navbar)
    -------------------------------------------------------------------------- */
 .navbar {
-  position: relative;
+  position: sticky;
+  top: 12px;
   z-index: 200;
   display: flex;
   align-items: center;
@@ -656,9 +658,11 @@ select:focus-visible {
   gap: 16px;
   padding: 10px 16px 10px 14px;
   background-color: var(--md-sys-color-surface-container);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: var(--md-sys-shape-corner-xl);
-  box-shadow: var(--md-sys-elevation-level1);
+  box-shadow: var(--md-sys-elevation-level2);
   margin-bottom: 24px;
 }
 
@@ -5268,6 +5272,7 @@ select:focus-visible {
    -------------------------------------------------------------------------- */
 @media (max-width: 900px) {
   .navbar {
+    top: 8px;
     flex-wrap: wrap;
     padding: 12px 14px;
     border-radius: var(--md-sys-shape-corner-lg);

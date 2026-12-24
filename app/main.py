@@ -715,6 +715,7 @@ async def download_batch(req: BatchDownloadRequest, request: Request, user: Dict
         raise HTTPException(status_code=400, detail=str(e))
 
     task_ids = []
+    sequential_key = f"playlist:{user['user_id']}"
     try:
         for idx, (item, url) in enumerate(zip(req.items, urls), start=1):
             tid = secrets.token_hex(8)
@@ -740,7 +741,8 @@ async def download_batch(req: BatchDownloadRequest, request: Request, user: Dict
                 is_photo=item.is_photo,
                 photo_url=item.photo_url,
                 user_id=user["user_id"],
-                role=user["role"]
+                role=user["role"],
+                sequential_key=sequential_key
             )
             task_ids.append(tid)
     except DownloadLimitError as e:

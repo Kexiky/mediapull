@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import threading
 import time
 import urllib.parse
 from collections import deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
@@ -1217,6 +1219,13 @@ def normalize_download_options(
     }
 
 
+def _posix_session_kwargs() -> Dict[str, Any]:
+    """Start child processes in their own session on POSIX so killpg kills child ffmpeg too."""
+    if sys.platform != "win32":
+        return {"start_new_session": True}
+    return {}
+
+
 async def terminate_process(proc: Optional["asyncio.subprocess.Process"], grace: float = 5.0) -> None:
     """Stop a subprocess and its children, wait for it and reap it (no zombies / orphaned ffmpeg)."""
     if proc is None or proc.returncode is not None:
@@ -1231,14 +1240,23 @@ async def terminate_process(proc: Optional["asyncio.subprocess.Process"], grace:
             )
             await killer.wait()
         else:
-            proc.terminate()
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.terminate()
     except (ProcessLookupError, OSError):
         pass
     try:
         await asyncio.wait_for(proc.wait(), timeout=grace)
     except asyncio.TimeoutError:
         try:
-            proc.kill()
+            if sys.platform != "win32":
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    proc.kill()
+            else:
+                proc.kill()
         except (ProcessLookupError, OSError):
             pass
         try:
@@ -1276,7 +1294,10 @@ class TaskState:
         self.error: Optional[str] = None
         self.logs = deque(maxlen=200)
         self.created_at = time.time()
+        self.started_at: Optional[float] = None
         self.target_dir: Optional[Path] = None
+        self.created_files: set = set()
+        self.pre_existing_files: Optional[set] = None
         self.process: Optional[asyncio.subprocess.Process] = None
         self.async_task: Optional[asyncio.Task] = None
 
@@ -1320,6 +1341,26 @@ class DownloaderManager:
         self._info_semaphore = None
         self._max_concurrent: Optional[int] = None
         self._bg_tasks: set = set()
+        self._sequential_locks: Dict[str, list] = {}
+
+    @asynccontextmanager
+    async def _acquire_sequential(self, key: Optional[str]):
+        if not key:
+            yield
+            return
+        entry = self._sequential_locks.get(key)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._sequential_locks[key] = entry
+        lock = entry[0]
+        entry[1] += 1
+        try:
+            async with lock:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and self._sequential_locks.get(key) is entry:
+                self._sequential_locks.pop(key, None)
 
     def _default_max_concurrent(self) -> int:
         env_val = os.getenv("MAX_CONCURRENT_DOWNLOADS", "").strip()
@@ -1399,6 +1440,7 @@ class DownloaderManager:
         pending = [t for t in list(self._bg_tasks) if not t.done()]
         if pending:
             await asyncio.wait(pending, timeout=10)
+        self._sequential_locks.clear()
         flush_meta_cache()
 
     # --- metadata extraction ---
@@ -1729,7 +1771,8 @@ class DownloaderManager:
         is_photo: bool = False,
         photo_url: Optional[str] = None,
         user_id: Optional[str] = CREATOR_USERNAME,
-        role: str = "guest"
+        role: str = "guest",
+        sequential_key: Optional[str] = None
     ) -> TaskState:
         """Validate the request and queue a download. Raises ValueError (bad input) or DownloadLimitError."""
         url = await validate_public_url(url)
@@ -1799,7 +1842,8 @@ class DownloaderManager:
                 playlist_index=playlist_index,
                 playlist_thumbnail=playlist_thumbnail,
                 is_photo=is_photo,
-                photo_url=photo_url
+                photo_url=photo_url,
+                sequential_key=sequential_key
             )
         )
         return state
@@ -1829,7 +1873,8 @@ class DownloaderManager:
         playlist_index: Optional[int] = None,
         playlist_thumbnail: Optional[str] = None,
         is_photo: bool = False,
-        photo_url: Optional[str] = None
+        photo_url: Optional[str] = None,
+        sequential_key: Optional[str] = None
     ):
         role = state.role
         role_cfg = ROLE_CONFIGS.get(role, ROLE_CONFIGS["guest"])
@@ -1838,57 +1883,65 @@ class DownloaderManager:
         state.logs.append("В очереди загрузок...")
 
         try:
-            async with self.semaphore:
+            async with self._acquire_sequential(sequential_key):
                 if state.status == "cancelled":
                     return
-                state.status = "downloading"
+                async with self.semaphore:
+                    if state.status == "cancelled":
+                        return
+                    state.status = "downloading"
+                    state.started_at = time.time()
 
-                # Quota is checked when the download actually starts (a batch queued all at once
-                # would otherwise pass the check together) and caps the size of this very download.
-                max_bytes = None
-                if limit_bytes:
-                    usage = await asyncio.to_thread(get_user_disk_usage, state.user_id, role, False)
-                    max_bytes = limit_bytes - usage["total_bytes"]
-                    if max_bytes <= 0:
-                        self._fail(state, f"Превышена квота хранилища для тарифа {role_cfg['title']} ({role_cfg['storage_limit_display']}). Освободите место в файлах.")
+                    # Quota is checked when the download actually starts (a batch queued all at once
+                    # would otherwise pass the check together) and caps the size of this very download.
+                    max_bytes = None
+                    if limit_bytes:
+                        usage = await asyncio.to_thread(get_user_disk_usage, state.user_id, role, False)
+                        max_bytes = limit_bytes - usage["total_bytes"]
+                        if max_bytes <= 0:
+                            self._fail(state, f"Превышена квота хранилища для тарифа {role_cfg['title']} ({role_cfg['storage_limit_display']}). Освободите место в файлах.")
+                            return
+
+                    target_dir = user_root
+                    prefix = ""
+                    if playlist_title:
+                        clean_folder = _safe_name(playlist_title, 80, "Плейлист")
+                        target_dir = user_root / clean_folder
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        cover_file = target_dir / ".cover.jpg"
+                        meta_file = target_dir / ".playlist_meta.json"
+                        if not meta_file.exists():
+                            try:
+                                with open(meta_file, "w", encoding="utf-8") as f:
+                                    json.dump({
+                                        "title": playlist_title,
+                                        "created_at": time.time(),
+                                        "cover_file": ".cover.jpg"
+                                    }, f, ensure_ascii=False, indent=2)
+                            except Exception:
+                                pass
+                        if playlist_thumbnail and not cover_file.exists():
+                            self._spawn(self._save_playlist_cover(target_dir, playlist_thumbnail))
+
+                        if playlist_index is not None:
+                            prefix = f"{playlist_index:02d}. "
+                    state.target_dir = target_dir
+                    try:
+                        state.pre_existing_files = {p.name for p in target_dir.iterdir() if p.is_file()}
+                    except OSError:
+                        state.pre_existing_files = set()
+
+                    if is_photo or mode == "photo":
+                        await self._download_photo(state, user_root, target_dir, prefix, photo_url, min(max_bytes, MAX_IMAGE_BYTES) if max_bytes else MAX_IMAGE_BYTES)
                         return
 
-                target_dir = user_root
-                prefix = ""
-                if playlist_title:
-                    clean_folder = _safe_name(playlist_title, 80, "Плейлист")
-                    target_dir = user_root / clean_folder
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    cover_file = target_dir / ".cover.jpg"
-                    meta_file = target_dir / ".playlist_meta.json"
-                    if not meta_file.exists():
-                        try:
-                            with open(meta_file, "w", encoding="utf-8") as f:
-                                json.dump({
-                                    "title": playlist_title,
-                                    "created_at": time.time(),
-                                    "cover_file": ".cover.jpg"
-                                }, f, ensure_ascii=False, indent=2)
-                        except Exception:
-                            pass
-                    if playlist_thumbnail and not cover_file.exists():
-                        self._spawn(self._save_playlist_cover(target_dir, playlist_thumbnail))
-
-                    if playlist_index is not None:
-                        prefix = f"{playlist_index:02d}. "
-                state.target_dir = target_dir
-
-                if is_photo or mode == "photo":
-                    await self._download_photo(state, user_root, target_dir, prefix, photo_url, min(max_bytes, MAX_IMAGE_BYTES) if max_bytes else MAX_IMAGE_BYTES)
-                    return
-
-                await self._run_ytdlp(
-                    state, user_root, target_dir, prefix, max_bytes,
-                    mode=mode, quality=quality, video_format=video_format, audio_format=audio_format,
-                    audio_quality=audio_quality, trim_start=trim_start, trim_end=trim_end,
-                    download_subtitles=download_subtitles, subtitles_lang=subtitles_lang,
-                    embed_subtitles=embed_subtitles, embed_thumbnail=embed_thumbnail, split_chapters=split_chapters,
-                )
+                    await self._run_ytdlp(
+                        state, user_root, target_dir, prefix, max_bytes,
+                        mode=mode, quality=quality, video_format=video_format, audio_format=audio_format,
+                        audio_quality=audio_quality, trim_start=trim_start, trim_end=trim_end,
+                        download_subtitles=download_subtitles, subtitles_lang=subtitles_lang,
+                        embed_subtitles=embed_subtitles, embed_thumbnail=embed_thumbnail, split_chapters=split_chapters,
+                    )
 
         except asyncio.CancelledError:
             state.status = "cancelled"
@@ -1904,21 +1957,160 @@ class DownloaderManager:
             invalidate_usage(state.user_id)
 
     def _cleanup_partials(self, state: TaskState) -> None:
-        """Remove .part / fragment / intermediate-format leftovers of a cancelled or failed download."""
+        """Remove partial, intermediate, companion, and (when cancelled) final files created by a task."""
         target_dir = state.target_dir
-        if not target_dir or not target_dir.exists():
-            return
+        user_root = get_user_root(state.user_id, state.role)
+        pre_existing = state.pre_existing_files or set()
+
+        protected_paths: set = set()
         for other in list(self.tasks.values()):
-            if other is not state and other.target_dir == target_dir and other.status in ("downloading", "converting"):
-                return  # another task is writing into the same folder
-        pattern = re.compile(r"(\.(part|ytdl|temp)$)|(\.part-Frag\d+$)|(\.f\d+\.[A-Za-z0-9]+(\.part)?$)")
-        since = state.created_at - 5
+            if other is state or other.status == "cancelled":
+                continue
+            if other.filepath:
+                try:
+                    protected_paths.add(Path(other.filepath).resolve())
+                except OSError:
+                    pass
+            for op in list(other.created_files):
+                try:
+                    protected_paths.add(Path(op).resolve())
+                except OSError:
+                    pass
+
         try:
-            for p in target_dir.iterdir():
-                if p.is_file() and pattern.search(p.name) and p.stat().st_mtime >= since:
-                    p.unlink(missing_ok=True)
+            target_resolved = target_dir.resolve() if target_dir and target_dir.exists() else None
         except OSError:
-            pass
+            target_resolved = None
+
+        def _purge_file_caches(p: Path) -> None:
+            try:
+                key = _cache_key(p)
+                with _meta_lock:
+                    _meta_cache.pop(key, None)
+            except Exception:
+                pass
+            try:
+                rel = _rel_posix(p, user_root)
+                thumb_path = THUMBNAILS_DIR / thumbnail_cache_name(state.user_id, rel)
+                thumb_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        def _unlink_if_owned(p: Path) -> None:
+            if not target_resolved:
+                return
+            try:
+                if not p.is_file():
+                    return
+                rp = p.resolve()
+                if rp.parent != target_resolved and not rp.is_relative_to(target_resolved):
+                    return
+                if p.name in (".playlist_meta.json", ".cover.jpg"):
+                    return
+                if p.name in pre_existing:
+                    return
+                if rp in protected_paths:
+                    return
+                p.unlink(missing_ok=True)
+                _purge_file_caches(p)
+            except OSError:
+                pass
+
+        # Pass 1: delete tracked paths even if another task is active in target_dir.
+        if target_resolved:
+            tracked = set()
+            for raw_p in list(state.created_files):
+                tracked.add(Path(raw_p))
+            if state.filepath:
+                tracked.add(Path(state.filepath))
+
+            companion_exts = (".part", ".ytdl", ".temp", ".webp", ".jpg", ".png", ".vtt", ".srt")
+            sibling_stems: set = set()
+            for p in tracked:
+                _unlink_if_owned(p)
+                base_name = p.name
+                # Strip trailing .part / .temp / .f<format> to find companion files.
+                stem = p.stem
+                stem = re.sub(r"(\.temp|\.part)$", "", stem)
+                stem = re.sub(r"\.f[A-Za-z0-9_-]+$", "", stem)
+                if stem:
+                    sibling_stems.add(stem)
+                try:
+                    for entry in target_dir.iterdir():
+                        if not entry.is_file():
+                            continue
+                        en = entry.name
+                        if en in (base_name + ".part", base_name + ".ytdl") or en.startswith(base_name + ".part-Frag"):
+                            _unlink_if_owned(entry)
+                except OSError:
+                    pass
+
+            if sibling_stems:
+                try:
+                    for entry in target_dir.iterdir():
+                        if not entry.is_file():
+                            continue
+                        if entry.suffix.lower() not in companion_exts:
+                            continue
+                        estem = entry.stem
+                        estem_clean = re.sub(r"\.f[A-Za-z0-9_-]+$", "", re.sub(r"(\.temp|\.part)$", "", estem))
+                        if estem in sibling_stems or estem_clean in sibling_stems:
+                            _unlink_if_owned(entry)
+                except OSError:
+                    pass
+
+        # Pass 2: folder scan when no other task is actively writing into target_dir.
+        other_active_in_dir = False
+        if target_dir:
+            for other in list(self.tasks.values()):
+                if other is not state and other.target_dir == target_dir and other.status in ("downloading", "converting"):
+                    other_active_in_dir = True
+                    break
+
+        if target_resolved and not other_active_in_dir:
+            since = (state.started_at or state.created_at) - 5
+            if state.status == "cancelled" and state.pre_existing_files is not None:
+                try:
+                    for p in list(target_dir.iterdir()):
+                        if p.is_file() and p.stat().st_mtime >= since:
+                            _unlink_if_owned(p)
+                except OSError:
+                    pass
+            else:
+                pattern = re.compile(r"(\.(part|ytdl|temp)$)|(\.temp\.[A-Za-z0-9]+$)|(\.part-Frag\d+$)|(\.f[A-Za-z0-9_-]+\.[A-Za-z0-9]+(\.part)?$)")
+                try:
+                    for p in list(target_dir.iterdir()):
+                        if p.is_file() and pattern.search(p.name) and p.stat().st_mtime >= since:
+                            _unlink_if_owned(p)
+                except OSError:
+                    pass
+
+        # Pass 3: remove an empty playlist folder left behind by a cancelled download.
+        if state.status == "cancelled" and state.playlist_title and target_dir and target_dir.exists():
+            try:
+                if target_dir.resolve() != user_root.resolve():
+                    other_playlist_task = any(
+                        other is not state
+                        and other.status in ACTIVE_STATUSES
+                        and (
+                            other.target_dir == target_dir
+                            or (other.user_id == state.user_id and other.playlist_title == state.playlist_title)
+                        )
+                        for other in list(self.tasks.values())
+                    )
+                    if not other_playlist_task:
+                        has_real_files = any(
+                            p.is_file() and p.name not in (".playlist_meta.json", ".cover.jpg", ".cover.tmp")
+                            for p in target_dir.iterdir()
+                        )
+                        if not has_real_files:
+                            shutil.rmtree(target_dir, ignore_errors=True)
+            except OSError:
+                pass
+
+        if state.status == "cancelled":
+            state.filepath = None
+            state.filename = None
 
     async def _download_photo(self, state: TaskState, user_root: Path, target_dir: Path, prefix: str, photo_url: Optional[str], max_bytes: int) -> None:
         state.logs.append("Скачивание фотографии в оригинальном разрешении...")
@@ -1940,19 +2132,28 @@ class DownloaderManager:
 
         clean_name = _safe_name(state.title, 120, "photo")
         out_file = target_dir / f"{prefix}{clean_name} [JPG].jpg"
+        tmp_file = out_file.with_name(out_file.name + ".part")
+        state.created_files.add(out_file)
+        state.created_files.add(tmp_file)
 
         def fetch_img():
             content = safe_fetch_bytes(img_target_url, max_bytes=max_bytes, timeout=20)
+            if state.status == "cancelled":
+                return
             if not looks_like_image(content):
                 raise ValueError("Не удалось получить валидное изображение (получен не файл изображения)")
-            tmp = out_file.with_name(out_file.name + ".part")
-            tmp.write_bytes(content)
-            os.replace(tmp, out_file)
+            tmp_file.write_bytes(content)
+            os.replace(tmp_file, out_file)
+            if state.status == "cancelled":
+                out_file.unlink(missing_ok=True)
 
         try:
             await asyncio.to_thread(fetch_img)
         except Exception as e_img:
             self._fail(state, f"Ошибка скачивания фото: {e_img}")
+            return
+
+        if state.status == "cancelled":
             return
 
         state.status = "completed"
@@ -2117,6 +2318,7 @@ class DownloaderManager:
             env=sub_env,
             limit=1024 * 1024,
             **subprocess_window_kwargs(),
+            **_posix_session_kwargs(),
         )
         state.process = proc
 
@@ -2124,6 +2326,7 @@ class DownloaderManager:
         last_error = None
         progress_regex = re.compile(r"(\d+(?:\.\d+)?)%\s*\|\s*([^|]+)\|\s*([^|]+)\|\s*([^|]+)\|\s*([^|\n]+)")
         merger_regex = re.compile(r'Merging formats into "([^"]+)"')
+        writing_regex = re.compile(r"Writing (?:video )?(?:thumbnail|subtitles).*? to:\s*(.+)$")
         idle_timeout = float(os.getenv("MEDIAPULL_DOWNLOAD_IDLE_TIMEOUT", "900"))
 
         # Stream stdout line by line
@@ -2171,14 +2374,20 @@ class DownloaderManager:
             safe_line = sanitize_error_text(line)
             # Check for merge / audio conversion / destinations
             merger_match = merger_regex.search(line)
+            writing_match = writing_regex.search(line)
             if merger_match:
                 final_filepath = merger_match.group(1)
+                state.created_files.add(Path(final_filepath))
                 state.status = "converting"
                 state.logs.append(safe_line)
             elif "Destination:" in line:
                 dest = line.split("Destination:", 1)[1].strip()
+                state.created_files.add(Path(dest))
                 if not dest.endswith((".part", ".ytdl", ".temp", ".webp")):
                     final_filepath = dest
+                state.logs.append(safe_line)
+            elif writing_match:
+                state.created_files.add(Path(writing_match.group(1).strip()))
                 state.logs.append(safe_line)
             elif "has already been downloaded" in line:
                 dest = line.replace("[download]", "").replace("has already been downloaded", "").strip()
@@ -2196,6 +2405,9 @@ class DownloaderManager:
 
         await proc.wait()
 
+        if state.status == "cancelled":
+            return
+
         if proc.returncode != 0:
             if state.status != "cancelled":
                 self._fail(state, last_error or f"Процесс завершился с кодом {proc.returncode}")
@@ -2204,7 +2416,7 @@ class DownloaderManager:
         if mode == "subtitles":
             found = [
                 p for p in target_dir.glob("*")
-                if p.is_file() and p.suffix.lower() in (".srt", ".vtt") and p.stat().st_mtime >= state.created_at - 10
+                if p.is_file() and p.suffix.lower() in (".srt", ".vtt") and p.stat().st_mtime >= (state.started_at or state.created_at) - 10
             ]
             found.sort(key=lambda p: (p.suffix.lower() != ".srt", -p.stat().st_mtime))
             if not found:
@@ -2227,7 +2439,7 @@ class DownloaderManager:
                 p for p in target_dir.glob("*")
                 if p.is_file() and not p.name.endswith((".part", ".ytdl", ".webp", ".temp", ".json"))
             ]
-            recent = [c for c in candidates if c.stat().st_mtime >= state.created_at - 10]
+            recent = [c for c in candidates if c.stat().st_mtime >= (state.started_at or state.created_at) - 10]
             if recent:
                 newest = max(recent, key=lambda f: f.stat().st_mtime)
             elif candidates:
@@ -2246,6 +2458,8 @@ class DownloaderManager:
             src_p = Path(state.filepath)
             gif_name = src_p.stem.replace(" [GIF_TEMP]", "") + " [GIF].gif"
             gif_path = target_dir / gif_name
+            state.created_files.add(src_p)
+            state.created_files.add(gif_path)
             gif_cmd = [
                 "ffmpeg", "-nostdin", "-y", "-i", str(src_p),
                 "-vf", "fps=15,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
@@ -2257,6 +2471,7 @@ class DownloaderManager:
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                     **subprocess_window_kwargs(),
+                    **_posix_session_kwargs(),
                 )
                 state.process = p_gif
                 try:
@@ -2271,6 +2486,9 @@ class DownloaderManager:
                     state.logs.append(f"GIF успешно сгенерирован: {state.filename}")
             except Exception as e_gif:
                 state.logs.append(f"Ошибка при создании GIF: {e_gif}")
+
+        if state.status == "cancelled":
+            return
 
         state.status = "completed"
         state.progress = 100.0

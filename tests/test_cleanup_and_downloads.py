@@ -253,3 +253,231 @@ def test_cancel_stops_the_process_and_leaves_no_partials(media_server):
     assert state.status == "cancelled"
     assert state.process is None or state.process.returncode is not None
     assert [p.name for p in get_user_root(uid).glob("*") if p.suffix in (".part", ".ytdl")] == []
+
+
+# ---------------------------------------------------------------------------
+# Sequential playlist downloads
+# ---------------------------------------------------------------------------
+def test_sequential_key_runs_tasks_one_by_one_in_order(no_dns):
+    async def scenario():
+        mgr = DownloaderManager()
+        mgr.set_max_concurrent(3)
+        cur = 0
+        max_seen = 0
+        order = []
+
+        async def fake_run(state, *args, **kwargs):
+            nonlocal cur, max_seen
+            cur += 1
+            max_seen = max(max_seen, cur)
+            order.append(state.id)
+            await asyncio.sleep(0.02)
+            state.status = "completed"
+            cur -= 1
+
+        mgr._run_ytdlp = fake_run
+        uid = "guest_" + "6" * 16
+        states = []
+        for i in range(5):
+            st = await mgr.start_download(
+                f"t{i}",
+                f"https://x.example/{i}",
+                f"Video {i}",
+                user_id=uid,
+                role="guest",
+                sequential_key="playlist:u1",
+            )
+            states.append(st)
+
+        await asyncio.gather(*(s.async_task for s in states))
+        assert max_seen == 1
+        assert order == ["t0", "t1", "t2", "t3", "t4"]
+        assert all(s.status == "completed" for s in states)
+        assert all(s.started_at is not None for s in states)
+        assert mgr._sequential_locks == {}
+
+    asyncio.run(scenario())
+
+
+def test_sequential_queue_continues_after_error_and_cancel(no_dns):
+    async def scenario():
+        mgr = DownloaderManager()
+        mgr.set_max_concurrent(3)
+        t0_started = asyncio.Event()
+        completed_order = []
+
+        async def fake_run(state, *args, **kwargs):
+            if state.id == "t0":
+                t0_started.set()
+                await asyncio.sleep(0.05)
+                raise RuntimeError("boom")
+            await asyncio.sleep(0.01)
+            completed_order.append(state.id)
+            state.status = "completed"
+
+        mgr._run_ytdlp = fake_run
+        uid = "guest_" + "7" * 16
+        states = []
+        for i in range(4):
+            st = await mgr.start_download(
+                f"t{i}",
+                f"https://x.example/{i}",
+                f"Video {i}",
+                user_id=uid,
+                role="guest",
+                sequential_key="playlist:u2",
+            )
+            states.append(st)
+
+        await asyncio.wait_for(t0_started.wait(), timeout=5)
+        mgr.cancel_task("t1")
+        await asyncio.gather(*(s.async_task for s in states), return_exceptions=True)
+
+        assert states[0].status == "error"
+        assert states[1].status == "cancelled"
+        assert states[2].status == "completed"
+        assert states[3].status == "completed"
+        assert completed_order == ["t2", "t3"]
+        assert mgr._sequential_locks == {}
+
+    asyncio.run(scenario())
+
+
+def test_download_batch_passes_sequential_key(client, no_dns, monkeypatch):
+    seen_keys = []
+
+    async def spy_start(self, **kwargs):
+        seen_keys.append(kwargs.get("sequential_key"))
+        return None
+
+    monkeypatch.setattr(downloader.DownloaderManager, "start_download", spy_start)
+    client.get("/api/auth/me")
+    items = [{"url": f"https://example.com/v{i}", "title": f"v{i}"} for i in range(3)]
+    r = client.post("/api/download-batch", json={"items": items, "playlist_title": "Test Playlist"})
+    assert r.status_code == 200, r.text
+    assert r.json()["queued_count"] == 3
+    assert len(seen_keys) == 3
+    assert all(isinstance(k, str) and k.startswith("playlist:") for k in seen_keys)
+    assert len(set(seen_keys)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Cancel removes all files created by the cancelled task
+# ---------------------------------------------------------------------------
+def test_cancel_deletes_all_created_files_and_preserves_existing(no_dns):
+    async def scenario():
+        mgr = DownloaderManager()
+        uid = "guest_" + "8" * 16
+        root = get_user_root(uid)
+        keep = root / "keep.mp4"
+        keep.write_bytes(b"keep")
+        started = asyncio.Event()
+        created = [
+            root / "clip.f251-drc.webm",
+            root / "clip [1080p].temp.mp4",
+            root / "clip [1080p].mp4",
+            root / "clip [1080p].webp",
+            root / "clip [1080p].mp4.part",
+        ]
+
+        async def fake_run(state, user_root, target_dir, *args, **kwargs):
+            for p in created:
+                p.write_bytes(b"temp")
+            started.set()
+            await asyncio.sleep(60)
+
+        mgr._run_ytdlp = fake_run
+        state = await mgr.start_download("c1", "https://x.example/clip", "Clip", user_id=uid, role="guest")
+        await asyncio.wait_for(started.wait(), timeout=5)
+        mgr.cancel_task("c1")
+        await asyncio.wait_for(state.async_task, timeout=10)
+
+        assert state.status == "cancelled"
+        assert state.filepath is None
+        assert keep.exists()
+        for p in created:
+            assert not p.exists(), f"{p.name} should have been deleted"
+
+    asyncio.run(scenario())
+
+
+def test_cancel_deletes_tracked_files_even_with_concurrent_download(no_dns):
+    async def scenario():
+        mgr = DownloaderManager()
+        mgr.set_max_concurrent(3)
+        uid = "guest_" + "9" * 16
+        root = get_user_root(uid)
+        a_started = asyncio.Event()
+        b_started = asyncio.Event()
+        b_release = asyncio.Event()
+        a_file = root / "a.mp4"
+        a_part = root / "a.mp4.part"
+        b_file = root / "b.mp4"
+
+        async def fake_run(state, user_root, target_dir, *args, **kwargs):
+            if state.id == "ta":
+                a_file.write_bytes(b"a")
+                a_part.write_bytes(b"ap")
+                state.created_files.add(a_file)
+                a_started.set()
+                await asyncio.sleep(60)
+            else:
+                b_file.write_bytes(b"b")
+                state.created_files.add(b_file)
+                state.filepath = str(b_file)
+                b_started.set()
+                await b_release.wait()
+                state.status = "completed"
+
+        mgr._run_ytdlp = fake_run
+        ta = await mgr.start_download("ta", "https://x.example/a", "A", user_id=uid, role="guest")
+        tb = await mgr.start_download("tb", "https://x.example/b", "B", user_id=uid, role="guest")
+        await asyncio.wait_for(asyncio.gather(a_started.wait(), b_started.wait()), timeout=5)
+
+        mgr.cancel_task("ta")
+        await asyncio.wait_for(ta.async_task, timeout=10)
+        assert ta.status == "cancelled"
+        assert not a_file.exists()
+        assert not a_part.exists()
+        assert b_file.exists()
+
+        b_release.set()
+        await asyncio.wait_for(tb.async_task, timeout=10)
+        assert tb.status == "completed"
+        assert b_file.exists()
+
+    asyncio.run(scenario())
+
+
+def test_cancel_removes_empty_playlist_folder(no_dns):
+    async def scenario():
+        mgr = DownloaderManager()
+        uid = "guest_" + "0" * 16
+        root = get_user_root(uid)
+        started = asyncio.Event()
+
+        async def fake_run(state, user_root, target_dir, *args, **kwargs):
+            (target_dir / "01. Track.mp3.part").write_bytes(b"partial")
+            started.set()
+            await asyncio.sleep(60)
+
+        mgr._run_ytdlp = fake_run
+        state = await mgr.start_download(
+            "pl1",
+            "https://x.example/track",
+            "Track",
+            playlist_title="Cancel Me",
+            playlist_index=1,
+            user_id=uid,
+            role="guest",
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        pl_dir = root / "Cancel Me"
+        assert pl_dir.is_dir()
+
+        mgr.cancel_task("pl1")
+        await asyncio.wait_for(state.async_task, timeout=10)
+        assert state.status == "cancelled"
+        assert not pl_dir.exists()
+
+    asyncio.run(scenario())
