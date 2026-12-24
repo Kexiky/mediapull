@@ -2180,12 +2180,17 @@ class DownloaderManager:
         if state.status == "cancelled":
             return
 
-        state.status = "completed"
-        state.progress = 100.0
         state.filepath = str(out_file)
         state.filename = _rel_posix(out_file, user_root)
         state.downloaded_str = format_size(out_file.stat().st_size)
-        await asyncio.to_thread(self._index_file, out_file, user_root, state.user_id, state.filename)
+        if not is_temp_user(state.user_id):
+            await asyncio.to_thread(self._index_file, out_file, user_root, state.user_id, state.filename)
+
+        if state.status == "cancelled":
+            return
+
+        state.progress = 100.0
+        state.status = "completed"
         state.logs.append(f"Фото успешно сохранено: {state.filename}")
 
     @staticmethod
@@ -2511,19 +2516,19 @@ class DownloaderManager:
             except Exception as e_gif:
                 state.logs.append(f"Ошибка при создании GIF: {e_gif}")
 
-        if state.status == "cancelled":
-            return
-
-        state.status = "completed"
-        state.progress = 100.0
-
         if state.filepath and os.path.exists(state.filepath):
             try:
                 state.downloaded_str = format_size(os.path.getsize(state.filepath))
             except OSError:
                 pass
-            await asyncio.to_thread(self._index_file, Path(state.filepath), user_root, state.user_id, state.filename)
+            if not is_temp_user(state.user_id):
+                await asyncio.to_thread(self._index_file, Path(state.filepath), user_root, state.user_id, state.filename)
 
+        if state.status == "cancelled":
+            return
+
+        state.progress = 100.0
+        state.status = "completed"
         state.logs.append(f"Загрузка успешно завершена: {state.filename}")
 
     async def retry_task(self, task_id: str, new_task_id: str, user_id: str, role: str) -> TaskState:

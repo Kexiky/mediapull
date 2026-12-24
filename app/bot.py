@@ -1352,7 +1352,17 @@ async def download_and_send_single(
         downloader_manager.cancel_task(task_id)
         downloader_manager.tasks.pop(task_id, None)
         if job_dir is not None:
-            shutil.rmtree(job_dir, ignore_errors=True)
+            for attempt in range(5):
+                if not job_dir.exists():
+                    break
+                try:
+                    shutil.rmtree(job_dir)
+                    break
+                except OSError:
+                    if attempt == 4:
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                    else:
+                        await asyncio.sleep(0.05)
         elif compressed is not None:
             compressed.unlink(missing_ok=True)  # library mode keeps the original, not the Telegram-sized copy
 
@@ -1570,7 +1580,17 @@ async def send_carousel(bot: Bot, msg: Message, tg_id: int, data: Dict[str, Any]
             downloader_manager.cancel_task(tid)
             downloader_manager.tasks.pop(tid, None)
         if job_dir is not None:
-            shutil.rmtree(job_dir, ignore_errors=True)
+            for attempt in range(5):
+                if not job_dir.exists():
+                    break
+                try:
+                    shutil.rmtree(job_dir)
+                    break
+                except OSError:
+                    if attempt == 4:
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                    else:
+                        await asyncio.sleep(0.05)
 
 
 def make_variant(action: str, quality: str, lang: str) -> str:
