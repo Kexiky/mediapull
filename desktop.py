@@ -118,9 +118,12 @@ def _enable_macos_webview_fullscreen(window) -> None:
     if sys.platform != "darwin":
         return
     try:
-        from webview.platforms.cocoa import BrowserView
-
-        bv = BrowserView.instances.get(getattr(window, "uid", None))
+        # Look up the already-loaded Cocoa backend instead of importing it, because
+        # importing webview.platforms.cocoa initializes NSApplication immediately.
+        cocoa_mod = sys.modules.get("webview.platforms.cocoa")
+        if cocoa_mod is None:
+            return
+        bv = cocoa_mod.BrowserView.instances.get(getattr(window, "uid", None))
         if not bv or not getattr(bv, "webview", None):
             return
         prefs = bv.webview.configuration().preferences()

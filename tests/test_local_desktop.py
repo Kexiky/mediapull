@@ -201,7 +201,7 @@ def test_pick_folder_uses_registered_hook():
         local_config.register_folder_picker(None)
 
 
-def test_desktop_js_api_toggle_fullscreen_and_macos_hook():
+def test_desktop_js_api_toggle_fullscreen_and_macos_hook(monkeypatch):
     prev_local = os.environ.get("MEDIAPULL_LOCAL_MODE")
     try:
         import desktop
@@ -217,7 +217,7 @@ def test_desktop_js_api_toggle_fullscreen_and_macos_hook():
     called = []
 
     class DummyWindow:
-        uid = "nonexistent-uid"
+        uid = "dummy-uid"
 
         def toggle_fullscreen(self):
             called.append(True)
@@ -227,5 +227,27 @@ def test_desktop_js_api_toggle_fullscreen_and_macos_hook():
     assert api.toggle_fullscreen() is True
     assert called == [True]
 
-    # Must not raise even when BrowserView has no matching window.
+    # When Cocoa backend is not loaded, hook must be a safe no-op without importing AppKit.
+    monkeypatch.delitem(sys.modules, "webview.platforms.cocoa", raising=False)
+    monkeypatch.setattr(desktop.sys, "platform", "darwin")
     desktop._enable_macos_webview_fullscreen(dummy)
+    assert "webview.platforms.cocoa" not in sys.modules
+
+    # When Cocoa backend is loaded, hook enables both HTML5 fullscreen flags.
+    pref_calls = []
+
+    class FakePrefs:
+        def setElementFullscreenEnabled_(self, val):
+            pref_calls.append(("element", val))
+
+        def setValue_forKey_(self, val, key):
+            pref_calls.append(("kv", val, key))
+
+    fake_bv = SimpleNamespace(
+        webview=SimpleNamespace(configuration=lambda: SimpleNamespace(preferences=lambda: FakePrefs()))
+    )
+    fake_cocoa = SimpleNamespace(BrowserView=SimpleNamespace(instances={dummy.uid: fake_bv}))
+    monkeypatch.setitem(sys.modules, "webview.platforms.cocoa", fake_cocoa)
+    desktop._enable_macos_webview_fullscreen(dummy)
+    assert ("element", True) in pref_calls
+    assert ("kv", True, "fullScreenEnabled") in pref_calls
