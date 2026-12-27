@@ -59,6 +59,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 function startAuthenticatedApp() {
   loadHistoryFiles(true);
+  loadVaultStatus();
   initGlobalProgressStream();
   loadTasksQueue();
 }
@@ -1038,11 +1039,13 @@ async function submitLogout() {
   try {
     await fetch("/api/auth/logout", { method: "POST" });
     closeCabinetModal();
+    resetVaultClientState();
     showToast("Вы вышли из учетной записи", "info");
     await checkAuthStatus();
     resetSessionStreams();
     if (!isAuthLocked()) {
       loadHistoryFiles(true);
+      loadVaultStatus();
     }
   } catch (e) {
     console.error("Logout error:", e);
@@ -1796,7 +1799,8 @@ async function startBatchDownload() {
     audio_quality: audioBitrate,
     embed_thumbnail: true,
     playlist_title: playlistTitle,
-    playlist_thumbnail: playlistThumbnail
+    playlist_thumbnail: playlistThumbnail,
+    target_folder: getSelectedVaultTargetFolder("selectPlaylistVaultFolder")
   };
 
   try {
@@ -1980,7 +1984,8 @@ async function startPhotoDownload() {
       mode: "photo",
       is_photo: true,
       photo_url: currentVideoInfo.photo_url || currentVideoInfo.thumbnail,
-      title: currentVideoInfo.title || "Instagram Photo"
+      title: currentVideoInfo.title || "Instagram Photo",
+      target_folder: getSelectedVaultTargetFolder("selectPhotoVaultFolder")
     };
 
     const res = await fetch("/api/download", {
@@ -2122,6 +2127,7 @@ async function startDownloadProcess() {
     embed_subtitles: embedSubs,
     embed_thumbnail: embedThumb,
     split_chapters: splitChapters,
+    target_folder: getSelectedVaultTargetFolder("selectSingleVaultFolder"),
   };
 
   try {
@@ -2963,11 +2969,481 @@ function copyTaskLogs() {
 let allHistoryFiles = [];
 let allPlaylists = [];
 let activePlaylistFolder = null;
+let activeHiddenFolder = null;
 let currentPlaylistQueue = [];
 let currentPlaylistQueueIndex = -1;
-let historyFilter = "all"; // "all", "playlists", "video", "audio"
+let historyFilter = "all"; // "all", "playlists", "video", "audio", "photo", "vault"
 let historySearchQuery = "";
 let historyViewMode = localStorage.getItem("yt_history_view") || "grid";
+
+// Hidden Folders (Vault) State
+let vaultHasPin = false;
+let vaultUnlocked = false;
+let vaultFolders = [];
+let vaultFiles = [];
+let vaultModalMode = null; // "setup" | "unlock" | "create" | "change_pin" | "move"
+let pendingVaultMoveFiles = [];
+
+function resetVaultClientState() {
+  vaultHasPin = false;
+  vaultUnlocked = false;
+  vaultFolders = [];
+  vaultFiles = [];
+  activeHiddenFolder = null;
+  pendingVaultMoveFiles = [];
+  if (historyFilter === "vault") {
+    historyFilter = "all";
+  }
+  updateVaultToggleUI();
+  syncVaultDownloadSelectors();
+}
+
+function updateVaultToggleUI() {
+  const btn = document.getElementById("btnVaultToggle");
+  const icon = document.getElementById("btnVaultToggleIcon");
+  const text = document.getElementById("btnVaultToggleText");
+  if (btn) {
+    btn.classList.toggle("unlocked", vaultUnlocked);
+  }
+  if (icon) {
+    icon.innerText = vaultUnlocked ? "lock_open" : "lock";
+  }
+  if (text) {
+    if (vaultUnlocked) {
+      text.innerText = vaultFolders.length > 0 ? `Скрытые (${vaultFolders.length})` : "Скрытые";
+    } else {
+      text.innerText = "Скрытые";
+    }
+  }
+  const multiBtn = document.getElementById("btnMultiMoveVault");
+  const multiText = document.getElementById("btnMultiMoveVaultText");
+  if (multiBtn && multiText) {
+    if (activeHiddenFolder) {
+      multiText.innerText = "Вынести из скрытой";
+    } else {
+      multiText.innerText = "В скрытую папку";
+    }
+  }
+}
+
+function getSelectedVaultTargetFolder(selectId) {
+  if (!vaultUnlocked || vaultFolders.length === 0) return null;
+  const sel = document.getElementById(selectId);
+  if (!sel || !sel.value) return null;
+  return sel.value;
+}
+
+function syncVaultDownloadSelectors() {
+  const pairs = [
+    ["singleVaultFolderRow", "selectSingleVaultFolder"],
+    ["photoVaultFolderRow", "selectPhotoVaultFolder"],
+    ["playlistVaultFolderRow", "selectPlaylistVaultFolder"],
+  ];
+  const show = vaultUnlocked && vaultFolders.length > 0;
+  for (const [rowId, selId] of pairs) {
+    const row = document.getElementById(rowId);
+    const sel = document.getElementById(selId);
+    if (row) row.style.display = show ? "block" : "none";
+    if (!sel) continue;
+    const prev = sel.value;
+    sel.innerHTML = `<option value="">Обычная папка загрузок</option>`;
+    if (show) {
+      for (const f of vaultFolders) {
+        const opt = document.createElement("option");
+        opt.value = f.folder_name;
+        opt.innerText = `🔒 ${f.title}`;
+        if (f.folder_name === prev) opt.selected = true;
+        sel.appendChild(opt);
+      }
+    }
+  }
+}
+
+async function loadVaultStatus() {
+  try {
+    const res = await fetch("/api/vault/status");
+    if (!res.ok) return;
+    const data = await res.json();
+    vaultHasPin = Boolean(data.has_pin);
+    vaultUnlocked = Boolean(data.unlocked);
+    vaultFolders = Array.isArray(data.folders) ? data.folders : [];
+    if (vaultUnlocked) {
+      await loadVaultFolders(true);
+    } else {
+      vaultFiles = [];
+      activeHiddenFolder = null;
+      if (historyFilter === "vault") historyFilter = "all";
+    }
+    updateVaultToggleUI();
+    syncVaultDownloadSelectors();
+  } catch (_) {}
+}
+
+async function loadVaultFolders(silent = false) {
+  try {
+    const res = await fetch("/api/vault/folders");
+    if (res.status === 403) {
+      vaultUnlocked = false;
+      vaultFolders = [];
+      vaultFiles = [];
+      activeHiddenFolder = null;
+      if (historyFilter === "vault") historyFilter = "all";
+      updateVaultToggleUI();
+      syncVaultDownloadSelectors();
+      if (!silent) openVaultModal("unlock");
+      return false;
+    }
+    if (!res.ok) return false;
+    const data = await res.json();
+    vaultHasPin = Boolean(data.has_pin);
+    vaultUnlocked = Boolean(data.unlocked);
+    vaultFolders = Array.isArray(data.folders) ? data.folders : [];
+    vaultFiles = Array.isArray(data.files) ? data.files : [];
+    updateVaultToggleUI();
+    syncVaultDownloadSelectors();
+    if (historyFilter === "vault" || activeHiddenFolder) {
+      renderHistoryCards();
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function handleVaultButtonClick() {
+  if (!vaultHasPin) {
+    openVaultModal("setup");
+    return;
+  }
+  if (!vaultUnlocked) {
+    openVaultModal("unlock");
+    return;
+  }
+  activePlaylistFolder = null;
+  activeHiddenFolder = null;
+  historyFilter = "vault";
+  document.querySelectorAll(".history-filter-pill").forEach(p => p.classList.remove("active"));
+  await loadVaultFolders(true);
+  renderHistoryCards();
+}
+
+function openVaultModal(mode, moveFilesList = null) {
+  vaultModalMode = mode;
+  if (Array.isArray(moveFilesList)) {
+    pendingVaultMoveFiles = moveFilesList.slice();
+  }
+  const modal = document.getElementById("vaultModal");
+  const icon = document.getElementById("vaultModalIcon");
+  const title = document.getElementById("vaultModalTitle");
+  const sub = document.getElementById("vaultModalSubtitle");
+  const err = document.getElementById("vaultErrorBanner");
+  const gName = document.getElementById("vaultFolderNameGroup");
+  const gOld = document.getElementById("vaultOldPinGroup");
+  const gPin = document.getElementById("vaultPinGroup");
+  const gConf = document.getElementById("vaultPinConfirmGroup");
+  const gMove = document.getElementById("vaultMoveSelectGroup");
+  const pinLabel = document.getElementById("vaultPinLabel");
+  const submitText = document.getElementById("btnVaultSubmitText");
+
+  if (!modal) return;
+  if (err) { err.style.display = "none"; err.innerText = ""; }
+  ["vaultFolderNameInput", "vaultOldPinInput", "vaultPinInput", "vaultPinConfirmInput"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  });
+
+  [gName, gOld, gPin, gConf, gMove].forEach(el => { if (el) el.style.display = "none"; });
+
+  if (mode === "setup") {
+    if (icon) icon.innerText = "lock";
+    if (title) title.innerText = "Создать скрытую папку";
+    if (sub) sub.innerText = "Задайте PIN/пароль и название. Папка будет скрыта в списке и системе.";
+    if (gName) gName.style.display = "block";
+    if (gPin) gPin.style.display = "block";
+    if (gConf) gConf.style.display = "block";
+    if (pinLabel) pinLabel.innerText = "PIN/пароль (от 4 символов):";
+    if (submitText) submitText.innerText = "Создать";
+  } else if (mode === "unlock") {
+    if (icon) icon.innerText = "lock";
+    if (title) title.innerText = "Открыть скрытые папки";
+    if (sub) sub.innerText = "Введите PIN/пароль для доступа";
+    if (gPin) gPin.style.display = "block";
+    if (pinLabel) pinLabel.innerText = "PIN/пароль:";
+    if (submitText) submitText.innerText = "Открыть";
+  } else if (mode === "create") {
+    if (icon) icon.innerText = "create_new_folder";
+    if (title) title.innerText = "Новая скрытая папка";
+    if (sub) sub.innerText = "Папка будет скрыта в «Моих файлах» и в Finder / Проводнике";
+    if (gName) gName.style.display = "block";
+    if (submitText) submitText.innerText = "Создать";
+  } else if (mode === "change_pin") {
+    if (icon) icon.innerText = "password";
+    if (title) title.innerText = "Сменить PIN/пароль";
+    if (sub) sub.innerText = "Действует для всех ваших скрытых папок";
+    if (gOld) gOld.style.display = "block";
+    if (gPin) gPin.style.display = "block";
+    if (gConf) gConf.style.display = "block";
+    if (pinLabel) pinLabel.innerText = "Новый PIN/пароль (от 4 символов):";
+    if (submitText) submitText.innerText = "Сохранить";
+  } else if (mode === "move") {
+    if (icon) icon.innerText = "drive_file_move";
+    if (title) title.innerText = "Переместить в скрытую папку";
+    if (sub) sub.innerText = `Выбрано файлов: ${pendingVaultMoveFiles.length}`;
+    if (gMove) gMove.style.display = "block";
+    const sel = document.getElementById("vaultMoveSelect");
+    if (sel) {
+      sel.innerHTML = "";
+      vaultFolders.forEach(f => {
+        const opt = document.createElement("option");
+        opt.value = f.folder_name;
+        opt.innerText = `🔒 ${f.title}`;
+        sel.appendChild(opt);
+      });
+    }
+    if (submitText) submitText.innerText = "Переместить";
+  }
+
+  modal.style.display = "flex";
+  setTimeout(() => {
+    const focusId = (mode === "setup" || mode === "create") ? "vaultFolderNameInput" : (mode === "change_pin" ? "vaultOldPinInput" : (mode === "unlock" ? "vaultPinInput" : "vaultMoveSelect"));
+    const el = document.getElementById(focusId);
+    if (el) el.focus();
+  }, 50);
+}
+
+function closeVaultModal(event) {
+  if (event && event.target && event.target.id !== "vaultModal" && !event.target.closest(".btn-modal-close")) {
+    return;
+  }
+  const modal = document.getElementById("vaultModal");
+  if (modal) modal.style.display = "none";
+  vaultModalMode = null;
+}
+
+function showVaultError(msg) {
+  const err = document.getElementById("vaultErrorBanner");
+  if (!err) return;
+  err.innerText = msg;
+  err.style.display = "block";
+}
+
+async function submitVaultModal() {
+  const mode = vaultModalMode;
+  const folderName = (document.getElementById("vaultFolderNameInput")?.value || "").trim();
+  const oldPin = (document.getElementById("vaultOldPinInput")?.value || "").trim();
+  const pin = (document.getElementById("vaultPinInput")?.value || "").trim();
+  const pinConfirm = (document.getElementById("vaultPinConfirmInput")?.value || "").trim();
+
+  try {
+    if (mode === "setup") {
+      if (!folderName) return showVaultError("Введите название папки");
+      if (pin.length < 4) return showVaultError("PIN/пароль должен содержать не менее 4 символов");
+      if (pin !== pinConfirm) return showVaultError("PIN/пароли не совпадают");
+      const res = await fetch("/api/vault/folders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: folderName, pin })
+      });
+      const data = await res.json();
+      if (!res.ok) return showVaultError(data.detail || "Не удалось создать скрытую папку");
+      vaultHasPin = true;
+      vaultUnlocked = true;
+      closeVaultModal();
+      await loadVaultFolders(true);
+      if (pendingVaultMoveFiles.length > 0) {
+        await moveFilesToVault(pendingVaultMoveFiles, data.folder.folder_name);
+        pendingVaultMoveFiles = [];
+      } else {
+        historyFilter = "vault";
+        renderHistoryCards();
+      }
+      showToast(`Скрытая папка «${data.folder.title}» создана`, "success");
+    } else if (mode === "unlock") {
+      if (!pin) return showVaultError("Введите PIN/пароль");
+      const res = await fetch("/api/vault/unlock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin })
+      });
+      const data = await res.json();
+      if (!res.ok) return showVaultError(data.detail || "Неверный PIN/пароль");
+      vaultHasPin = true;
+      vaultUnlocked = true;
+      vaultFolders = data.folders || [];
+      vaultFiles = data.files || [];
+      updateVaultToggleUI();
+      syncVaultDownloadSelectors();
+      closeVaultModal();
+      if (pendingVaultMoveFiles.length > 0) {
+        if (vaultFolders.length > 0) {
+          openVaultModal("move", pendingVaultMoveFiles);
+        } else {
+          openVaultModal("create", pendingVaultMoveFiles);
+        }
+      } else {
+        historyFilter = "vault";
+        activePlaylistFolder = null;
+        activeHiddenFolder = null;
+        document.querySelectorAll(".history-filter-pill").forEach(p => p.classList.remove("active"));
+        renderHistoryCards();
+      }
+      showToast("Скрытые папки открыты", "success");
+    } else if (mode === "create") {
+      if (!folderName) return showVaultError("Введите название папки");
+      const res = await fetch("/api/vault/folders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: folderName })
+      });
+      const data = await res.json();
+      if (!res.ok) return showVaultError(data.detail || "Не удалось создать папку");
+      closeVaultModal();
+      await loadVaultFolders(true);
+      if (pendingVaultMoveFiles.length > 0) {
+        await moveFilesToVault(pendingVaultMoveFiles, data.folder.folder_name);
+        pendingVaultMoveFiles = [];
+      } else {
+        historyFilter = "vault";
+        renderHistoryCards();
+      }
+      showToast(`Скрытая папка «${data.folder.title}» создана`, "success");
+    } else if (mode === "change_pin") {
+      if (!oldPin) return showVaultError("Введите текущий PIN/пароль");
+      if (pin.length < 4) return showVaultError("Новый PIN/пароль должен содержать не менее 4 символов");
+      if (pin !== pinConfirm) return showVaultError("Новые PIN/пароли не совпадают");
+      const res = await fetch("/api/vault/change-pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old_pin: oldPin, new_pin: pin })
+      });
+      const data = await res.json();
+      if (!res.ok) return showVaultError(data.detail || "Не удалось сменить PIN/пароль");
+      closeVaultModal();
+      showToast("PIN/пароль успешно изменён", "success");
+    } else if (mode === "move") {
+      const target = document.getElementById("vaultMoveSelect")?.value || "";
+      if (!target) return showVaultError("Выберите скрытую папку");
+      const files = pendingVaultMoveFiles.slice();
+      pendingVaultMoveFiles = [];
+      closeVaultModal();
+      await moveFilesToVault(files, target);
+    }
+  } catch (e) {
+    showVaultError("Ошибка соединения с сервером");
+  }
+}
+
+async function lockVault() {
+  try {
+    await fetch("/api/vault/lock", { method: "POST" });
+  } catch (_) {}
+  vaultUnlocked = false;
+  vaultFolders = [];
+  vaultFiles = [];
+  activeHiddenFolder = null;
+  pendingVaultMoveFiles = [];
+  if (historyFilter === "vault") {
+    historyFilter = "all";
+    const pillAll = document.getElementById("filterPillAll");
+    if (pillAll) pillAll.classList.add("active");
+  }
+  updateVaultToggleUI();
+  syncVaultDownloadSelectors();
+  renderHistoryCards();
+  showToast("Скрытые папки заблокированы", "info");
+}
+
+function openMoveToVaultModal(filenames) {
+  if (!Array.isArray(filenames) || filenames.length === 0) return;
+  if (!vaultHasPin) {
+    openVaultModal("setup", filenames);
+    return;
+  }
+  if (!vaultUnlocked) {
+    openVaultModal("unlock", filenames);
+    return;
+  }
+  if (vaultFolders.length === 0) {
+    openVaultModal("create", filenames);
+    return;
+  }
+  openVaultModal("move", filenames);
+}
+
+async function moveFilesToVault(filenames, targetFolder) {
+  try {
+    const res = await fetch("/api/vault/move", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filenames, target_folder: targetFolder || null })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (res.status === 403) {
+        openVaultModal("unlock", filenames);
+        return;
+      }
+      throw new Error(data.detail || "Не удалось переместить файлы");
+    }
+    if (isMultiSelectMode) {
+      selectedHistoryFiles.clear();
+      toggleMultiSelectMode();
+    }
+    const label = targetFolder ? `Перемещено в скрытую папку: ${data.moved_count}` : `Вынесено в общие файлы: ${data.moved_count}`;
+    showToast(label, "success");
+    await loadHistoryFiles(true);
+    if (vaultUnlocked) {
+      await loadVaultFolders(true);
+    }
+  } catch (err) {
+    showToast(err.message || "Ошибка перемещения", "error");
+  }
+}
+
+async function handleMultiVaultAction() {
+  const files = Array.from(selectedHistoryFiles);
+  if (files.length === 0) {
+    showToast("Выберите хотя бы один файл", "error");
+    return;
+  }
+  if (activeHiddenFolder) {
+    await moveFilesToVault(files, null);
+  } else {
+    openMoveToVaultModal(files);
+  }
+}
+
+function openHiddenFolderView(folderName) {
+  activePlaylistFolder = null;
+  activeHiddenFolder = folderName;
+  historyFilter = "vault";
+  document.querySelectorAll(".history-filter-pill").forEach(p => p.classList.remove("active"));
+  updateVaultToggleUI();
+  renderHistoryCards();
+  const banner = document.getElementById("playlistViewBanner");
+  if (banner) banner.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function deleteHiddenFolder(folderName) {
+  const pl = vaultFolders.find(p => p.folder_name === folderName);
+  const title = pl ? pl.title : folderName;
+  const count = pl ? pl.video_count : 0;
+  if (!confirm(`Удалить скрытую папку «${title}» (${count} файлов)?\n\nВсе файлы внутри будут удалены.`)) {
+    return;
+  }
+  try {
+    const res = await fetch(`/api/vault/folders/${encodeURIComponent(folderName)}`, { method: "DELETE" });
+    if (!res.ok) throw new Error();
+    if (activeHiddenFolder === folderName) {
+      activeHiddenFolder = null;
+    }
+    showToast(`Скрытая папка «${title}» удалена`, "info");
+    await loadVaultFolders(true);
+    renderHistoryCards();
+  } catch (_) {
+    showToast("Не удалось удалить скрытую папку", "error");
+  }
+}
 
 // Set initial view mode icon
 document.addEventListener("DOMContentLoaded", () => {
@@ -3084,7 +3560,10 @@ function updateMultiSelectCount() {
 }
 
 function selectAllHistoryFiles() {
-  allHistoryFiles.forEach(f => selectedHistoryFiles.add(f.filename));
+  const source = activeHiddenFolder
+    ? vaultFiles.filter(f => f.playlist_folder === activeHiddenFolder)
+    : allHistoryFiles;
+  source.forEach(f => selectedHistoryFiles.add(f.filename));
   updateMultiSelectCount();
   renderHistoryCards();
 }
@@ -3230,15 +3709,31 @@ function renderHistoryCards() {
   const list = document.getElementById("filesList");
   const subtitle = document.getElementById("historySubtitle");
 
-  // Playlist Detail View Banner
+  // Hidden Folders (Vault) Toolbar
+  const vaultBar = document.getElementById("vaultBar");
+  if (vaultBar) {
+    vaultBar.style.display = (vaultUnlocked && (historyFilter === "vault" || activeHiddenFolder)) ? "flex" : "none";
+  }
+  updateVaultToggleUI();
+
+  // Playlist / Hidden Folder Detail View Banner
   const playlistBanner = document.getElementById("playlistViewBanner");
   const playlistBannerTitle = document.getElementById("playlistBannerTitle");
   const playlistBannerStats = document.getElementById("playlistBannerStats");
+  const detailFolderName = activeHiddenFolder || activePlaylistFolder;
 
-  if (activePlaylistFolder) {
-    const pl = allPlaylists.find(p => p.folder_name === activePlaylistFolder);
+  if (detailFolderName) {
+    const pl = activeHiddenFolder
+      ? vaultFolders.find(p => p.folder_name === activeHiddenFolder)
+      : allPlaylists.find(p => p.folder_name === activePlaylistFolder);
     if (playlistBanner) playlistBanner.style.display = "flex";
-    if (playlistBannerTitle) playlistBannerTitle.innerText = pl ? pl.title : activePlaylistFolder;
+    if (playlistBannerTitle) playlistBannerTitle.innerText = pl ? pl.title : detailFolderName;
+    const tagEl = playlistBanner ? playlistBanner.querySelector(".playlist-pill-tag") : null;
+    if (tagEl) {
+      tagEl.innerHTML = activeHiddenFolder
+        ? `${mdIcon("lock", "sm")}<span>Скрытая папка</span>`
+        : `${mdIcon("playlist_play", "sm")}<span>Плейлист</span>`;
+    }
     if (playlistBannerStats) {
       const vCount = pl ? pl.video_count : 0;
       const szStr = pl ? pl.total_size_str : "";
@@ -3258,6 +3753,39 @@ function renderHistoryCards() {
     }
   } else {
     if (playlistBanner) playlistBanner.style.display = "none";
+  }
+
+  // Handle Hidden Folders Tab (filter === 'vault' and !activeHiddenFolder)
+  if (!activeHiddenFolder && historyFilter === "vault") {
+    let filteredVault = vaultFolders.slice();
+    if (historySearchQuery.trim()) {
+      const q = historySearchQuery.trim().toLowerCase();
+      filteredVault = filteredVault.filter(p =>
+        (p.title || "").toLowerCase().includes(q) ||
+        (p.folder_name || "").toLowerCase().includes(q)
+      );
+    }
+
+    if (subtitle) {
+      const totalBytes = filteredVault.reduce((acc, p) => acc + (p.total_size_bytes || 0), 0);
+      subtitle.innerText = `${filteredVault.length} скрытых папок (${formatHumanSize(totalBytes)})`;
+    }
+
+    if (filteredVault.length === 0) {
+      empty.style.display = "block";
+      list.innerHTML = "";
+      if (emptyTitle) emptyTitle.innerText = vaultFolders.length === 0 ? "Пока нет скрытых папок" : "Ничего не найдено";
+      if (emptyDesc) emptyDesc.innerText = vaultFolders.length === 0 ? "Нажмите «Создать папку» выше, чтобы добавить скрытую папку." : "По вашему запросу скрытых папок не найдено.";
+      if (btnGoTo) btnGoTo.style.display = "none";
+      return;
+    }
+
+    empty.style.display = "none";
+    list.innerHTML = "";
+    filteredVault.forEach(pl => {
+      list.appendChild(createHiddenFolderCardElement(pl));
+    });
+    return;
   }
 
   // Handle Playlists Tab (filter === 'playlists' and !activePlaylistFolder)
@@ -3300,9 +3828,11 @@ function renderHistoryCards() {
   }
 
   // File filtering logic
-  let filtered = allHistoryFiles.slice();
+  let filtered = activeHiddenFolder ? vaultFiles.slice() : allHistoryFiles.slice();
 
-  if (activePlaylistFolder) {
+  if (activeHiddenFolder) {
+    filtered = filtered.filter(f => f.playlist_folder === activeHiddenFolder);
+  } else if (activePlaylistFolder) {
     filtered = filtered.filter(f => f.playlist_folder === activePlaylistFolder);
   } else if (historyFilter === "video") {
     filtered = filtered.filter(f => f.is_video);
@@ -3382,7 +3912,10 @@ function renderHistoryCards() {
   if (subtitle) {
     const totalBytes = allHistoryFiles.reduce((acc, f) => acc + (f.size_bytes || 0), 0);
     const sizeStr = formatHumanSize(totalBytes);
-    if (activePlaylistFolder) {
+    if (activeHiddenFolder) {
+      const hfBytes = filtered.reduce((acc, f) => acc + (f.size_bytes || 0), 0);
+      subtitle.innerText = `${filtered.length} файлов в скрытой папке • ${formatHumanSize(hfBytes)}`;
+    } else if (activePlaylistFolder) {
       subtitle.innerText = `${filtered.length} файлов из плейлиста • ${sizeStr} • сохранено локально`;
     } else if (playlistsToDisplay.length > 0 && displayFiles.length > 0) {
       subtitle.innerText = `${playlistsToDisplay.length} плейлистов, ${displayFiles.length} отдельных файлов (${sizeStr}) • сохранено локально`;
@@ -3395,7 +3928,11 @@ function renderHistoryCards() {
     empty.style.display = "block";
     list.innerHTML = "";
 
-    if (allHistoryFiles.length === 0 && allPlaylists.length === 0) {
+    if (activeHiddenFolder) {
+      if (emptyTitle) emptyTitle.innerText = "В скрытой папке пока пусто";
+      if (emptyDesc) emptyDesc.innerText = "Переместите сюда скачанные файлы или выберите эту папку при загрузке.";
+      if (btnGoTo) btnGoTo.style.display = "none";
+    } else if (allHistoryFiles.length === 0 && allPlaylists.length === 0) {
       if (emptyTitle) emptyTitle.innerText = "Пока нет скачанных файлов";
       if (emptyDesc) emptyDesc.innerText = "Вставьте ссылку на медиа или плейлист на вкладке «Загрузчик», чтобы начать скачивание.";
       if (btnGoTo) btnGoTo.style.display = "inline-block";
@@ -3520,6 +4057,9 @@ function renderHistoryCards() {
 
         <div class="yt-card-actions">
           ${playActionBtn}
+          <button type="button" class="btn-yt-vault" title="${activeHiddenFolder ? 'Вынести в общие файлы' : 'Переместить в скрытую папку'}" onclick="event.stopPropagation(); ${activeHiddenFolder ? `moveFilesToVault([${jsArg(f.filename)}], null)` : `openMoveToVaultModal([${jsArg(f.filename)}])`}">
+            ${mdIcon(activeHiddenFolder ? "lock_open" : "lock", "sm")}
+          </button>
           <button type="button" class="btn-card-reveal" title="Показать ${escapeHtml(getFileManagerInName())}" onclick="revealInFinder(${jsArg(f.filename)})">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
             <span>${escapeHtml(getFileManagerButton())}</span>
@@ -3595,6 +4135,61 @@ function createPlaylistCardElement(pl) {
   return card;
 }
 
+function createHiddenFolderCardElement(pl) {
+  const card = document.createElement("div");
+  card.className = "yt-video-card yt-playlist-card yt-hidden-folder-card";
+  card.onclick = () => openHiddenFolderView(pl.folder_name);
+
+  const cleanTitle = pl.title || pl.folder_name;
+  const thumbTarget = pl.first_thumbnail_file || pl.first_video_file || "";
+  const thumbUrl = pl.thumbnail_url || (thumbTarget ? `/api/thumbnail/${encodeURIComponent(thumbTarget)}` : "");
+  const itemCount = pl.video_count !== undefined ? pl.video_count : (pl.files ? pl.files.length : 0);
+
+  const coverHtml = thumbUrl
+    ? `<img class="yt-thumb-img" src="${escapeHtml(safeUrl(thumbUrl))}" alt="${escapeHtml(cleanTitle)}" loading="lazy" onerror="this.style.opacity='0.35'">`
+    : `<div class="vault-empty-cover">${mdIcon("lock", "lg")}</div>`;
+
+  card.innerHTML = `
+    <div class="yt-thumb-wrapper yt-playlist-thumb" title="Открыть скрытую папку «${escapeHtml(cleanTitle)}»">
+      ${coverHtml}
+      <div class="yt-playlist-overlay-side">
+        <span class="material-symbols-rounded" aria-hidden="true">lock</span>
+        <span class="pl-overlay-count">${escapeHtml(itemCount)}</span>
+        <span class="pl-overlay-text">ФАЙЛОВ</span>
+      </div>
+      <span class="playlist-card-pill">${mdIcon("lock", "xs")}<span>Скрытая папка</span></span>
+    </div>
+
+    <div class="yt-card-content">
+      <h4 class="yt-card-title" title="${escapeHtml(cleanTitle)}">${escapeHtml(cleanTitle)}</h4>
+      <div class="yt-card-meta-row">
+        <span class="yt-meta-format">${escapeHtml(itemCount)} файлов</span>
+        <span class="yt-meta-dot">&bull;</span>
+        <span>${escapeHtml(pl.total_size_str)}</span>
+        ${pl.total_duration_str ? `<span class="yt-meta-dot">&bull;</span><span>${escapeHtml(pl.total_duration_str)}</span>` : ''}
+      </div>
+
+      <div class="yt-card-actions">
+        <button type="button" class="btn-yt-play" title="Открыть папку" onclick="event.stopPropagation(); openHiddenFolderView(${jsArg(pl.folder_name)})">
+          <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+          <span>Открыть</span>
+        </button>
+        <button type="button" class="btn-card-reveal" title="Показать папку ${escapeHtml(getFileManagerInName())}" onclick="event.stopPropagation(); openPlaylistInFinder(${jsArg(pl.folder_name)})">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+          <span>${escapeHtml(getFileManagerButton())}</span>
+        </button>
+        <button type="button" class="btn-yt-download" title="Скачать ZIP архивом" onclick="event.stopPropagation(); downloadPlaylistZipDirect(${jsArg(pl.folder_name)})">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+        </button>
+        <button type="button" class="btn-yt-delete" title="Удалить скрытую папку" onclick="event.stopPropagation(); deleteHiddenFolder(${jsArg(pl.folder_name)})">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+        </button>
+      </div>
+    </div>
+  `;
+  return card;
+}
+
 // Playlist Navigation & Actions
 function openPlaylistDetailView(folderName) {
   activePlaylistFolder = folderName;
@@ -3608,9 +4203,15 @@ function openPlaylistDetailView(folderName) {
 }
 
 function exitPlaylistView(shouldRerender = true) {
-  activePlaylistFolder = null;
+  if (activeHiddenFolder) {
+    activeHiddenFolder = null;
+    historyFilter = "vault";
+  } else {
+    activePlaylistFolder = null;
+  }
   const banner = document.getElementById("playlistViewBanner");
   if (banner) banner.style.display = "none";
+  updateVaultToggleUI();
   if (shouldRerender) {
     renderHistoryCards();
   }
@@ -3670,24 +4271,32 @@ async function deletePlaylistFolder(folderName) {
 }
 
 async function openCurrentPlaylistFolder() {
-  if (!activePlaylistFolder) return;
-  openPlaylistInFinder(activePlaylistFolder);
+  const folder = activeHiddenFolder || activePlaylistFolder;
+  if (!folder) return;
+  openPlaylistInFinder(folder);
 }
 
 async function downloadCurrentPlaylistZip() {
-  if (!activePlaylistFolder) return;
-  downloadPlaylistZipDirect(activePlaylistFolder);
+  const folder = activeHiddenFolder || activePlaylistFolder;
+  if (!folder) return;
+  downloadPlaylistZipDirect(folder);
 }
 
 async function deleteCurrentPlaylist() {
+  if (activeHiddenFolder) {
+    deleteHiddenFolder(activeHiddenFolder);
+    return;
+  }
   if (!activePlaylistFolder) return;
   deletePlaylistFolder(activePlaylistFolder);
 }
 
 // Playlist Sequential Playback in Player Modal
 function playAllCurrentPlaylist() {
-  if (!activePlaylistFolder) return;
-  const plFiles = allHistoryFiles.filter(f => f.playlist_folder === activePlaylistFolder);
+  const folder = activeHiddenFolder || activePlaylistFolder;
+  if (!folder) return;
+  const pool = activeHiddenFolder ? vaultFiles : allHistoryFiles;
+  const plFiles = pool.filter(f => f.playlist_folder === folder);
   if (plFiles.length === 0) {
     showToast("В плейлисте нет файлов для воспроизведения", "warning");
     return;
@@ -3877,6 +4486,9 @@ function formatHumanSize(bytes) {
 
 // Filter & Search Functions
 function setHistoryFilter(filter) {
+  if (activeHiddenFolder && filter !== "vault") {
+    activeHiddenFolder = null;
+  }
   if (activePlaylistFolder && filter !== "playlists") {
     exitPlaylistView(false);
   }
@@ -3888,8 +4500,10 @@ function setHistoryFilter(filter) {
   else if (filter === "audio") pillId = "filterPillAudio";
   else if (filter === "photo") pillId = "filterPillPhotos";
 
-  const activePill = document.getElementById(pillId);
-  if (activePill) activePill.classList.add("active");
+  if (filter !== "vault") {
+    const activePill = document.getElementById(pillId);
+    if (activePill) activePill.classList.add("active");
+  }
   renderHistoryCards();
 }
 
@@ -3949,7 +4563,10 @@ async function deleteHistoryFile(encodedFilename) {
 
     if (res.ok) {
       showToast("Файл удалён с диска", "info");
-      loadHistoryFiles();
+      if (activeHiddenFolder && vaultUnlocked) {
+        await loadVaultFolders(true);
+      }
+      loadHistoryFiles(Boolean(activeHiddenFolder));
     } else {
       throw new Error();
     }
@@ -4038,14 +4655,16 @@ async function openPlayerModal(encodedFilename, startTime = null) {
 
   if (modal) modal.classList.remove("is-expanded-fullscreen");
 
-  const foundFile = allHistoryFiles.find(f => f.filename === filename);
+  const combinedFiles = activeHiddenFolder ? vaultFiles : allHistoryFiles;
+  const foundFile = combinedFiles.find(f => f.filename === filename) || vaultFiles.find(f => f.filename === filename) || allHistoryFiles.find(f => f.filename === filename);
   modalTitle.innerText = (foundFile && foundFile.title) ? foundFile.title : filename;
   const streamUrl = `/api/stream/${encodeURIComponent(filename)}`;
 
   // Manage playlist/library queue in modal
   if (foundFile && foundFile.playlist_folder) {
     if (!currentPlaylistQueue || currentPlaylistQueue.length === 0 || currentPlaylistQueue[0].playlist_folder !== foundFile.playlist_folder) {
-      currentPlaylistQueue = allHistoryFiles.filter(f => f.playlist_folder === foundFile.playlist_folder);
+      const queuePool = foundFile.is_hidden ? vaultFiles : allHistoryFiles;
+      currentPlaylistQueue = queuePool.filter(f => f.playlist_folder === foundFile.playlist_folder);
       currentPlaylistQueue.sort((a, b) => {
         const idxA = getFilePlaylistOrder(a);
         const idxB = getFilePlaylistOrder(b);
@@ -4183,8 +4802,11 @@ function openLightboxModal(encodedFilename) {
   currentLightboxFilename = filename;
 
   // Build photo queue from currently filtered/visible photos
-  let photoFiles = allHistoryFiles.filter(f => f.is_photo || f.is_image);
-  if (activePlaylistFolder) {
+  const photoPool = activeHiddenFolder ? vaultFiles : allHistoryFiles;
+  let photoFiles = photoPool.filter(f => f.is_photo || f.is_image);
+  if (activeHiddenFolder) {
+    photoFiles = photoFiles.filter(f => f.playlist_folder === activeHiddenFolder);
+  } else if (activePlaylistFolder) {
     photoFiles = photoFiles.filter(f => f.playlist_folder === activePlaylistFolder);
   }
   currentPhotoQueue = photoFiles;
@@ -4292,6 +4914,17 @@ document.addEventListener("keydown", (e) => {
   }
   if (cabinetModal && cabinetModal.style.display === "flex" && e.key === "Escape") {
     closeCabinetModal();
+    return;
+  }
+
+  const vaultModal = document.getElementById("vaultModal");
+  if (vaultModal && vaultModal.style.display === "flex") {
+    if (e.key === "Escape") {
+      closeVaultModal();
+    } else if (e.key === "Enter" && e.target && e.target.tagName === "INPUT") {
+      e.preventDefault();
+      submitVaultModal();
+    }
     return;
   }
 

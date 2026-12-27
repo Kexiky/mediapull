@@ -21,6 +21,7 @@ from starlette.background import BackgroundTask
 from starlette.datastructures import MutableHeaders
 
 import app.downloader as dl
+import app.vault as vault
 from app.downloader import (
     downloader_manager, DownloadLimitError, resolve_download_path,
     get_user_disk_usage, format_size, remove_user_files, assert_public_host, validate_media_url,
@@ -60,6 +61,7 @@ _register_limiter = SlidingWindowLimiter(max_events=5, window_seconds=3600)
 _info_limiter = SlidingWindowLimiter(max_events=30, window_seconds=60)
 _download_ip_limiter = SlidingWindowLimiter(max_events=30, window_seconds=300)
 _zip_limiter = SlidingWindowLimiter(max_events=10, window_seconds=300)
+_vault_unlock_limiter = SlidingWindowLimiter(max_events=10, window_seconds=300)
 
 
 @asynccontextmanager
@@ -341,6 +343,7 @@ class DownloadRequest(BaseModel):
     split_chapters: bool = False
     is_photo: bool = False
     photo_url: Optional[str] = Field(default=None, max_length=2048)
+    target_folder: Optional[str] = Field(default=None, max_length=120)
 
 
 class BatchItem(BaseModel):
@@ -349,6 +352,7 @@ class BatchItem(BaseModel):
     index: Optional[int] = None
     is_photo: bool = False
     photo_url: Optional[str] = Field(default=None, max_length=2048)
+    target_folder: Optional[str] = Field(default=None, max_length=120)
 
 
 class BatchDownloadRequest(BaseModel):
@@ -364,6 +368,26 @@ class BatchDownloadRequest(BaseModel):
     embed_thumbnail: bool = True
     playlist_title: Optional[str] = Field(default=None, max_length=300)
     playlist_thumbnail: Optional[str] = Field(default=None, max_length=2048)
+    target_folder: Optional[str] = Field(default=None, max_length=120)
+
+
+class VaultUnlockRequest(BaseModel):
+    pin: str = Field(max_length=64)
+
+
+class VaultChangePinRequest(BaseModel):
+    old_pin: str = Field(max_length=64)
+    new_pin: str = Field(max_length=64)
+
+
+class VaultCreateFolderRequest(BaseModel):
+    title: str = Field(max_length=120)
+    pin: Optional[str] = Field(default=None, max_length=64)
+
+
+class VaultMoveRequest(BaseModel):
+    filenames: List[str] = Field(max_length=MAX_ZIP_FILES)
+    target_folder: Optional[str] = Field(default=None, max_length=120)
 
 
 class BatchFilesRequest(BaseModel):
@@ -649,8 +673,36 @@ async def get_info(req: InfoRequest, request: Request, user: Dict[str, Any] = De
         raise HTTPException(status_code=400, detail=str(e))
 
 
+def _set_vault_cookie(request: Request, res: Response, token: str) -> None:
+    res.set_cookie(
+        vault.VAULT_COOKIE, token, max_age=vault.VAULT_UNLOCK_TTL,
+        httponly=True, samesite="lax", secure=request_is_https(request),
+    )
+
+
+def _assert_path_vault_access(target: Optional[Path], request: Request, user: Dict[str, Any]) -> None:
+    if not target:
+        return
+    user_root = dl.get_user_root(user["user_id"], user["role"])
+    if vault.is_path_in_hidden_folder(target, user_root) and not vault.is_vault_unlocked(request, user["user_id"]):
+        raise HTTPException(status_code=403, detail="Скрытая папка заблокирована. Введите PIN-код.")
+
+
+def _resolve_target_vault_folder(target_folder: Optional[str], request: Request, user: Dict[str, Any]) -> Optional[str]:
+    clean = (target_folder or "").strip()
+    if not clean:
+        return None
+    if not vault.is_vault_unlocked(request, user["user_id"]):
+        raise HTTPException(status_code=403, detail="Скрытая папка заблокирована. Введите PIN-код.")
+    resolved = vault.resolve_hidden_folder(user["user_id"], clean)
+    if not resolved:
+        raise HTTPException(status_code=400, detail="Указанная скрытая папка не найдена")
+    return resolved.name
+
+
 @app.post("/api/download")
 async def start_download(req: DownloadRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    target_subfolder = _resolve_target_vault_folder(req.target_folder, request, user)
     if not user.get("is_admin"):
         ip = client_ip(request)
         if not _download_ip_limiter.hit(ip):
@@ -680,7 +732,8 @@ async def start_download(req: DownloadRequest, request: Request, user: Dict[str,
             is_photo=req.is_photo,
             photo_url=photo_url,
             user_id=user["user_id"],
-            role=user["role"]
+            role=user["role"],
+            target_subfolder=target_subfolder,
         )
     except DownloadLimitError as e:
         raise HTTPException(status_code=429, detail=str(e))
@@ -693,6 +746,7 @@ async def start_download(req: DownloadRequest, request: Request, user: Dict[str,
 async def download_batch(req: BatchDownloadRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
     if not req.items:
         raise HTTPException(status_code=400, detail="Список элементов пуст")
+    target_subfolder = _resolve_target_vault_folder(req.target_folder, request, user)
     if not user.get("is_admin"):
         ip = client_ip(request)
         if not _download_ip_limiter.hit(ip):
@@ -742,7 +796,8 @@ async def download_batch(req: BatchDownloadRequest, request: Request, user: Dict
                 photo_url=item.photo_url,
                 user_id=user["user_id"],
                 role=user["role"],
-                sequential_key=sequential_key
+                sequential_key=sequential_key,
+                target_subfolder=target_subfolder,
             )
             task_ids.append(tid)
     except DownloadLimitError as e:
@@ -927,7 +982,8 @@ async def get_history(request: Request, user: Dict[str, Any] = Depends(require_a
 
 
 @app.api_route("/api/thumbnail/{filename:path}", methods=["GET", "HEAD"])
-async def get_thumbnail(filename: str, user: Dict[str, Any] = Depends(require_access)):
+async def get_thumbnail(filename: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    _assert_path_vault_access(resolve_download_path(filename, user_id=user["user_id"]), request, user)
     thumb_path = await asyncio.to_thread(downloader_manager.get_or_create_thumbnail, filename, user_id=user["user_id"])
 
     if thumb_path and thumb_path.exists() and thumb_path.stat().st_size > 0:
@@ -940,7 +996,8 @@ async def get_thumbnail(filename: str, user: Dict[str, Any] = Depends(require_ac
 
 
 @app.delete("/api/history/{filename:path}")
-async def delete_history_item(filename: str, user: Dict[str, Any] = Depends(require_access)):
+async def delete_history_item(filename: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    _assert_path_vault_access(resolve_download_path(filename, user_id=user["user_id"]), request, user)
     success = await asyncio.to_thread(downloader_manager.delete_file, filename, user_id=user["user_id"])
     if not success:
         raise HTTPException(status_code=404, detail="Файл не найден на диске")
@@ -948,7 +1005,8 @@ async def delete_history_item(filename: str, user: Dict[str, Any] = Depends(requ
 
 
 @app.delete("/api/playlist/{folder_name:path}")
-async def delete_playlist(folder_name: str, user: Dict[str, Any] = Depends(require_access)):
+async def delete_playlist(folder_name: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    _assert_path_vault_access(resolve_download_path(folder_name, user_id=user["user_id"]), request, user)
     success = await asyncio.to_thread(downloader_manager.delete_playlist, folder_name, user_id=user["user_id"])
     if not success:
         raise HTTPException(status_code=404, detail="Плейлист не найден")
@@ -1005,6 +1063,7 @@ def _check_zip_budget(files: List[Path], user: Dict[str, Any]) -> None:
 @app.api_route("/api/playlist/zip/{folder_name:path}", methods=["GET", "HEAD"])
 async def download_playlist_zip(folder_name: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
     folder_path = resolve_download_path(folder_name, user_id=user["user_id"])
+    _assert_path_vault_access(folder_path, request, user)
     if not folder_path or not folder_path.is_dir():
         raise HTTPException(status_code=404, detail="Папка плейлиста не найдена")
 
@@ -1020,13 +1079,14 @@ async def download_playlist_zip(folder_name: str, request: Request, user: Dict[s
 
 
 @app.post("/api/batch/zip")
-async def batch_zip_download(req: BatchFilesRequest, user: Dict[str, Any] = Depends(require_access)):
+async def batch_zip_download(req: BatchFilesRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
     if not req.filenames:
         raise HTTPException(status_code=400, detail="Не выбраны файлы для архивации")
 
     files = []
     for fn in req.filenames:
         target = resolve_download_path(fn, user_id=user["user_id"])
+        _assert_path_vault_access(target, request, user)
         if target and target.is_file():
             files.append(target)
     if not files:
@@ -1038,8 +1098,9 @@ async def batch_zip_download(req: BatchFilesRequest, user: Dict[str, Any] = Depe
 
 
 @app.api_route("/api/files/{filename:path}", methods=["GET", "HEAD"])
-async def download_file(filename: str, user: Dict[str, Any] = Depends(require_access)):
+async def download_file(filename: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
     target = resolve_download_path(filename, user_id=user["user_id"])
+    _assert_path_vault_access(target, request, user)
     if not target or not target.is_file():
         raise HTTPException(status_code=404, detail="Файл не найден")
 
@@ -1098,6 +1159,7 @@ def parse_range_header(header: Optional[str], size: int) -> Optional[Tuple[int, 
 @app.api_route("/api/stream/{filename:path}", methods=["GET", "HEAD"])
 async def stream_file(filename: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
     target = resolve_download_path(filename, user_id=user["user_id"])
+    _assert_path_vault_access(target, request, user)
     if not target or not target.is_file():
         raise HTTPException(status_code=404, detail="Файл не найден")
 
@@ -1131,9 +1193,11 @@ async def stream_file(filename: str, request: Request, user: Dict[str, Any] = De
 
 
 @app.post("/api/batch/delete")
-async def batch_delete_files(req: BatchFilesRequest, user: Dict[str, Any] = Depends(require_access)):
+async def batch_delete_files(req: BatchFilesRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
     if not req.filenames:
         raise HTTPException(status_code=400, detail="Не выбраны файлы")
+    for fn in req.filenames:
+        _assert_path_vault_access(resolve_download_path(fn, user_id=user["user_id"]), request, user)
     return await asyncio.to_thread(downloader_manager.delete_files_batch, req.filenames, user_id=user["user_id"])
 
 
@@ -1150,6 +1214,7 @@ def _require_local_desktop(request: Request, user: Dict[str, Any]) -> None:
 @app.post("/api/reveal/{filename:path}")
 async def reveal_file(filename: str, request: Request, user: Dict[str, Any] = Depends(current_user)):
     _require_local_desktop(request, user)
+    _assert_path_vault_access(resolve_download_path(filename, user_id=user["user_id"]), request, user)
     success = await asyncio.to_thread(downloader_manager.reveal_in_finder, filename, user_id=user["user_id"])
     if not success:
         raise HTTPException(status_code=404, detail="Файл не найден")
@@ -1160,8 +1225,144 @@ async def reveal_file(filename: str, request: Request, user: Dict[str, Any] = De
 async def open_folder(request: Request, req: Optional[OpenFolderRequest] = None, user: Dict[str, Any] = Depends(current_user)):
     _require_local_desktop(request, user)
     sub = req.subfolder if req else None
+    if sub:
+        _assert_path_vault_access(resolve_download_path(sub, user_id=user["user_id"]), request, user)
     success = await asyncio.to_thread(downloader_manager.open_downloads_folder, sub, user_id=user["user_id"])
     return {"status": "opened" if success else "failed"}
+
+
+# ---------------------------------------------------------------------------
+# Hidden folders (Vault)
+# ---------------------------------------------------------------------------
+def _require_vault_unlocked(request: Request, user: Dict[str, Any]) -> None:
+    if not vault.has_pin(user["user_id"]):
+        raise HTTPException(status_code=403, detail="PIN-код для скрытых папок ещё не задан")
+    if not vault.is_vault_unlocked(request, user["user_id"]):
+        raise HTTPException(status_code=403, detail="Скрытые папки заблокированы. Введите PIN-код.")
+
+
+@app.get("/api/vault/status")
+async def vault_status(request: Request, user: Dict[str, Any] = Depends(require_access)):
+    uid = user["user_id"]
+    pin_set = vault.has_pin(uid)
+    unlocked = pin_set and vault.is_vault_unlocked(request, uid)
+    folders = []
+    if unlocked:
+        data = await asyncio.to_thread(vault.list_hidden_folders, uid, user["role"])
+        folders = data["folders"]
+    return json_response(request, user, {
+        "has_pin": pin_set,
+        "unlocked": unlocked,
+        "folders": folders,
+    })
+
+
+@app.post("/api/vault/unlock")
+async def vault_unlock(req: VaultUnlockRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    uid = user["user_id"]
+    if not vault.has_pin(uid):
+        raise HTTPException(status_code=400, detail="PIN-код ещё не установлен")
+    if not _vault_unlock_limiter.hit(uid):
+        raise too_many_requests(_vault_unlock_limiter, uid, "Слишком много неверных попыток. Подождите немного.")
+    if not vault.verify_pin(uid, req.pin):
+        raise HTTPException(status_code=401, detail="Неверный PIN/пароль")
+    _vault_unlock_limiter.reset(uid)
+    token = vault.create_vault_token(uid)
+    data = await asyncio.to_thread(vault.list_hidden_folders, uid, user["role"])
+    res = json_response(request, user, {
+        "has_pin": True,
+        "unlocked": True,
+        "folders": data["folders"],
+        "files": data["files"],
+    })
+    _set_vault_cookie(request, res, token)
+    return res
+
+
+@app.post("/api/vault/lock")
+async def vault_lock(request: Request, user: Dict[str, Any] = Depends(require_access)):
+    res = json_response(request, user, {"unlocked": False})
+    res.delete_cookie(vault.VAULT_COOKIE, httponly=True, samesite="lax", secure=request_is_https(request))
+    return res
+
+
+@app.post("/api/vault/change-pin")
+async def vault_change_pin(req: VaultChangePinRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    uid = user["user_id"]
+    if not vault.has_pin(uid):
+        raise HTTPException(status_code=400, detail="PIN-код ещё не установлен")
+    if not _vault_unlock_limiter.hit(uid):
+        raise too_many_requests(_vault_unlock_limiter, uid, "Слишком много неверных попыток. Подождите немного.")
+    try:
+        vault.change_pin(uid, req.old_pin, req.new_pin)
+    except ValueError as e:
+        msg = str(e)
+        code = 401 if "Неверный" in msg else 400
+        raise HTTPException(status_code=code, detail=msg)
+    _vault_unlock_limiter.reset(uid)
+    token = vault.create_vault_token(uid)
+    res = json_response(request, user, {"status": "ok", "unlocked": True})
+    _set_vault_cookie(request, res, token)
+    return res
+
+
+@app.get("/api/vault/folders")
+async def vault_get_folders(request: Request, user: Dict[str, Any] = Depends(require_access)):
+    _require_vault_unlocked(request, user)
+    data = await asyncio.to_thread(vault.list_hidden_folders, user["user_id"], user["role"])
+    return json_response(request, user, {
+        "has_pin": True,
+        "unlocked": True,
+        "folders": data["folders"],
+        "files": data["files"],
+    })
+
+
+@app.post("/api/vault/folders")
+async def vault_create_folder(req: VaultCreateFolderRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    uid = user["user_id"]
+    new_token: Optional[str] = None
+    if not vault.has_pin(uid):
+        if not req.pin:
+            raise HTTPException(status_code=400, detail="Задайте PIN/пароль для защиты скрытых папок")
+        try:
+            vault.set_pin(uid, req.pin)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        new_token = vault.create_vault_token(uid)
+    else:
+        _require_vault_unlocked(request, user)
+
+    try:
+        folder = await asyncio.to_thread(vault.create_hidden_folder, uid, user["role"], req.title)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    res = json_response(request, user, {"status": "ok", "folder": folder, "has_pin": True, "unlocked": True})
+    if new_token:
+        _set_vault_cookie(request, res, new_token)
+    return res
+
+
+@app.delete("/api/vault/folders/{folder_name:path}")
+async def vault_delete_folder(folder_name: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    _require_vault_unlocked(request, user)
+    ok = await asyncio.to_thread(vault.delete_hidden_folder, user["user_id"], user["role"], folder_name)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Скрытая папка не найдена")
+    return json_response(request, user, {"deleted": folder_name})
+
+
+@app.post("/api/vault/move")
+async def vault_move_files(req: VaultMoveRequest, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    _require_vault_unlocked(request, user)
+    if not req.filenames:
+        raise HTTPException(status_code=400, detail="Не выбраны файлы")
+    try:
+        result = await asyncio.to_thread(vault.move_files, user["user_id"], user["role"], req.filenames, req.target_folder)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return json_response(request, user, result)
 
 
 # ---------------------------------------------------------------------------
@@ -1257,12 +1458,14 @@ async def local_open_data_dir(request: Request):
 # Subtitles
 # ---------------------------------------------------------------------------
 @app.get("/api/subtitles/{filename:path}")
-async def get_subtitles(filename: str, user: Dict[str, Any] = Depends(require_access)):
+async def get_subtitles(filename: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    _assert_path_vault_access(resolve_download_path(filename, user_id=user["user_id"]), request, user)
     subs = await asyncio.to_thread(downloader_manager.get_file_subtitles, filename, user_id=user["user_id"])
     return {"subtitles": subs}
 
 
-async def _subtitle_vtt_response(filename: str, track_id: str, user: Dict[str, Any]) -> Response:
+async def _subtitle_vtt_response(filename: str, track_id: str, request: Request, user: Dict[str, Any]) -> Response:
+    _assert_path_vault_access(resolve_download_path(filename, user_id=user["user_id"]), request, user)
     vtt_content = await asyncio.to_thread(downloader_manager.extract_subtitle_vtt, filename, track_id, user_id=user["user_id"])
     if not vtt_content:
         raise HTTPException(status_code=404, detail="Субтитры не найдены")
@@ -1270,13 +1473,13 @@ async def _subtitle_vtt_response(filename: str, track_id: str, user: Dict[str, A
 
 
 @app.get("/api/subtitles-track")
-async def get_subtitle_vtt_param(filename: str, track_id: str, user: Dict[str, Any] = Depends(require_access)):
-    return await _subtitle_vtt_response(filename, track_id, user)
+async def get_subtitle_vtt_param(filename: str, track_id: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    return await _subtitle_vtt_response(filename, track_id, request, user)
 
 
 @app.get("/api/subtitles-track/{filename}/{track_id:path}")
-async def get_subtitle_vtt(filename: str, track_id: str, user: Dict[str, Any] = Depends(require_access)):
-    return await _subtitle_vtt_response(filename, track_id, user)
+async def get_subtitle_vtt(filename: str, track_id: str, request: Request, user: Dict[str, Any] = Depends(require_access)):
+    return await _subtitle_vtt_response(filename, track_id, request, user)
 
 
 # Mount static frontend

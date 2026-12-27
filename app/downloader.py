@@ -1774,7 +1774,8 @@ class DownloaderManager:
         photo_url: Optional[str] = None,
         user_id: Optional[str] = CREATOR_USERNAME,
         role: str = "guest",
-        sequential_key: Optional[str] = None
+        sequential_key: Optional[str] = None,
+        target_subfolder: Optional[str] = None
     ) -> TaskState:
         """Validate the request and queue a download. Raises ValueError (bad input) or DownloadLimitError."""
         url = await validate_public_url(url)
@@ -1843,6 +1844,7 @@ class DownloaderManager:
             "is_photo": is_photo,
             "photo_url": photo_url,
             "sequential_key": sequential_key,
+            "target_subfolder": target_subfolder,
         }
         self.tasks[task_id] = state
 
@@ -1867,7 +1869,8 @@ class DownloaderManager:
                 playlist_thumbnail=playlist_thumbnail,
                 is_photo=is_photo,
                 photo_url=photo_url,
-                sequential_key=sequential_key
+                sequential_key=sequential_key,
+                target_subfolder=target_subfolder
             )
         )
         return state
@@ -1898,7 +1901,8 @@ class DownloaderManager:
         playlist_thumbnail: Optional[str] = None,
         is_photo: bool = False,
         photo_url: Optional[str] = None,
-        sequential_key: Optional[str] = None
+        sequential_key: Optional[str] = None,
+        target_subfolder: Optional[str] = None
     ):
         role = state.role
         role_cfg = ROLE_CONFIGS.get(role, ROLE_CONFIGS["guest"])
@@ -1928,13 +1932,20 @@ class DownloaderManager:
 
                     target_dir = user_root
                     prefix = ""
-                    if playlist_title:
+                    if target_subfolder:
+                        candidate = (user_root / target_subfolder).resolve()
+                        if candidate.is_relative_to(user_root.resolve()):
+                            target_dir = candidate
+                            target_dir.mkdir(parents=True, exist_ok=True)
+                        if playlist_index is not None:
+                            prefix = f"{playlist_index:02d}. "
+                    elif playlist_title:
                         clean_folder = _safe_name(playlist_title, 80, "Плейлист")
                         target_dir = user_root / clean_folder
                         target_dir.mkdir(parents=True, exist_ok=True)
                         cover_file = target_dir / ".cover.jpg"
                         meta_file = target_dir / ".playlist_meta.json"
-                        if not meta_file.exists():
+                        if not meta_file.exists() and not (target_dir / ".vault_meta.json").is_file():
                             try:
                                 with open(meta_file, "w", encoding="utf-8") as f:
                                     json.dump({
@@ -2109,8 +2120,8 @@ class DownloaderManager:
                 except OSError:
                     pass
 
-        # Pass 3: remove an empty playlist folder left behind by a cancelled download.
-        if state.status == "cancelled" and state.playlist_title and target_dir and target_dir.exists():
+        # Pass 3: remove an empty playlist folder left behind by a cancelled download (never delete hidden vault folders).
+        if state.status == "cancelled" and state.playlist_title and target_dir and target_dir.exists() and not (target_dir / ".vault_meta.json").is_file():
             try:
                 if target_dir.resolve() != user_root.resolve():
                     other_playlist_task = any(
@@ -2620,11 +2631,11 @@ class DownloaderManager:
 
         root_entries = sorted(user_root.iterdir())
 
-        # 1. Scan subdirectories (playlist folders)
+        # 1. Scan subdirectories (playlist folders; hidden vault folders are excluded)
         for folder in root_entries:
             if is_creator_root and folder.name in RESERVED_ROOT_DIRS:
                 continue
-            if not folder.is_dir() or folder.name.startswith("."):
+            if not folder.is_dir() or folder.name.startswith(".") or (folder / ".vault_meta.json").is_file():
                 continue
 
             folder_files = []

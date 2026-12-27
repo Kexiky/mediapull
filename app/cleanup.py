@@ -57,7 +57,8 @@ def _clean_directory_by_ttl(target_dir: Path, ttl_seconds: int, now: float) -> t
     # helper files (.cover.jpg, .playlist_meta.json) which must not keep an empty playlist alive.
     for sub_dir in sorted((p for p in target_dir.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
         try:
-            if (sub_dir.exists() and (sub_dir in emptied_by_us or now - sub_dir.stat().st_mtime > 600)  # spare a folder a download is just creating
+            if (sub_dir.exists() and not (sub_dir / ".vault_meta.json").exists()
+                    and (sub_dir in emptied_by_us or now - sub_dir.stat().st_mtime > 600)  # spare a folder a download is just creating
                     and all(child.name.startswith(".") and child.is_file() for child in sub_dir.iterdir())):
                 shutil.rmtree(sub_dir, ignore_errors=True)
         except Exception:

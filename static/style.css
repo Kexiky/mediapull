@@ -5849,3 +5849,161 @@ body.is-local-app .yt-ttl-badge {
     grid-template-columns: 1fr;
   }
 }
+
+/* --------------------------------------------------------------------------
+   24. Hidden Folders (Vault)
+   -------------------------------------------------------------------------- */
+.btn-vault-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.btn-vault-toggle:hover {
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.btn-vault-toggle.unlocked {
+  background-color: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+  border-color: transparent;
+}
+
+.vault-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border-radius: var(--md-sys-shape-corner-lg);
+  background-color: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.vault-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--md-sys-color-on-surface);
+}
+
+.vault-bar-title {
+  font-weight: 600;
+  font-size: 0.94rem;
+}
+
+.vault-bar-subtitle {
+  font-size: 0.8rem;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.vault-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.yt-hidden-folder-card .yt-playlist-thumb {
+  background: linear-gradient(135deg, var(--md-sys-color-surface-container-highest), var(--md-sys-color-surface-container));
+}
+
+.vault-empty-cover {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.vault-empty-cover .material-symbols-rounded {
+  font-size: 46px;
+  opacity: 0.7;
+}
+
+.btn-yt-vault {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.btn-yt-vault:hover {
+  background-color: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+  border-color: transparent;
+}
+
+.btn-multi-vault {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+  font-size: 0.84rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: opacity var(--transition-fast);
+}
+
+.btn-multi-vault:hover {
+  opacity: 0.9;
+}
+
+.vault-folder-select-row {
+  padding: 10px 12px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background-color: color-mix(in srgb, var(--md-sys-color-tertiary-container) 35%, transparent);
+  border: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.vault-modal-body {
+  padding: 18px 20px 20px;
+}
+
+.vault-modal-body .form-group {
+  margin-bottom: 14px;
+}
+
+.vault-error-banner {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background-color: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  font-size: 0.84rem;
+}
+
+.vault-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 18px;
+}

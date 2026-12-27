@@ -15,7 +15,7 @@ os.environ["MEDIAPULL_MIN_FREE_DISK_GB"] = "0"
 
 import pytest  # noqa: E402
 
-from app import auth, database, downloader, main  # noqa: E402
+from app import auth, database, downloader, main, vault  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -41,8 +41,9 @@ def _fresh_state():
     downloader.downloader_manager.tasks.clear()
 
     for limiter in (main._login_ip_limiter, main._login_user_limiter, main._register_limiter,
-                    main._info_limiter, main._zip_limiter, auth._new_guest_limiter):
+                    main._info_limiter, main._zip_limiter, main._vault_unlock_limiter, auth._new_guest_limiter):
         limiter.reset()
+    vault.reset_pins_file()
     yield
 
 
